@@ -3358,61 +3358,55 @@ async function handleMessages(req, res) {
 
 // ── 动态模型列表 ────────────────────────────────────
 
-let dynamicModels = null;
-let modelsLastFetch = 0;
-// 1.96.x CLI 的目录刷新（fetchOnce）用裸 fetch、**不带认证**，
-// 只发 accept + if-none-match("<catalogVersion>") ；304 表示版本未变、沿用当前目录。
-// 这里对齐该可观测形状：catalogVersion 取自响应体，首次请求无版本可带。
-let catalogVersion = '';
+// 列表和版本始终作为同一个快照更新。刷新失败时保留旧快照和刷新时间。
+let modelCatalog = null;
 
 async function fetchModels(apiKey) {
-  const now = Date.now();
-  if (dynamicModels && (now - modelsLastFetch) < CFG.modelRefreshIntervalMs) {
-    return dynamicModels;
+  const cached = modelCatalog;
+  if (cached && Date.now() - cached.fetchedAt < CFG.modelRefreshIntervalMs) {
+    return cached.models;
   }
+  if (!apiKey || !CFG.useProviderModels) return MODELS;
+
+  // 目录接口使用匿名请求。仅当本地有对应的有效列表时才发送条件头。
+  const fetchCatalog = (version) => upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
+    headers: { accept: 'application/json', ...(version ? { 'if-none-match': `"${version}"` } : {}) },
+    signal: AbortSignal.timeout(10000),
+  });
 
   try {
-    if (!apiKey || !CFG.useProviderModels) throw new Error('Provider models disabled');
-
-    const headers = { 'accept': 'application/json' };
-    if (catalogVersion) headers['if-none-match'] = `"${catalogVersion}"`;
-    let response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
-      headers,
-      signal: AbortSignal.timeout(10000),
-    });
-
+    let response = await fetchCatalog(cached?.version);
     if (response.status === 304) {
-      if (dynamicModels) {
-        modelsLastFetch = now;   // 版本未变：缓存继续有效
-        return dynamicModels;
+      if (cached) {
+        // 并发刷新可能已经写入另一版目录，不能让旧响应覆盖新快照。
+        if (modelCatalog === cached) cached.fetchedAt = Date.now();
+        return modelCatalog.models;
       }
-      // 无缓存可复用（正常流程不可达，但缓存被清空后会到达）：清掉版本号并无条件重取一次。
-      catalogVersion = '';
-      response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
-        headers: { 'accept': 'application/json' },
-        signal: AbortSignal.timeout(10000),
-      });
+      response = await fetchCatalog();
     }
-    if (response.ok) {
-      const data = await response.json();
-      if (Array.isArray(data?.data)) {
-        if (typeof data.catalogVersion === 'string') catalogVersion = data.catalogVersion;
-        dynamicModels = data.data.map(m => ({
-          id: m.id,
-          name: m.name || m.id,
-        }));
-        modelsLastFetch = now;
-        log('info', 'Fetched models from Provider API', { count: dynamicModels.length, catalogVersion: catalogVersion || null });
-        return dynamicModels;
-      }
-    }
-    log('warn', 'Provider models fetch failed, using hardcoded list', { status: response.status });
-  } catch (e) {
-    log('warn', 'Provider models fetch error, using hardcoded list', { error: e.message });
-  }
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-  // Fallback to hardcoded MODELS
-  return MODELS;
+    const data = await response.json();
+    const version = data?.catalogVersion;
+    // 版本用作带双引号的 ETag，不能含引号、空白或控制字符。
+    if (typeof version !== 'string' || !/^[\x21\x23-\x7e]+$/.test(version)) {
+      throw new Error('Invalid catalog version');
+    }
+    if (!Array.isArray(data.data) || !data.data.length ||
+        data.data.some(m => typeof m?.id !== 'string' || !m.id.trim())) {
+      throw new Error('Empty or invalid model list');
+    }
+    const models = data.data.map(m => ({ id: m.id, name: m.name || m.id }));
+    if (modelCatalog !== cached) return modelCatalog.models;
+    modelCatalog = { models, version, fetchedAt: Date.now() };
+    log('info', 'Fetched models from Provider API', { count: models.length, catalogVersion: version });
+    return models;
+  } catch (e) {
+    log('warn', 'Provider models fetch failed', {
+      error: e.message, fallback: modelCatalog ? 'cached' : 'hardcoded',
+    });
+    return modelCatalog?.models ?? MODELS;
+  }
 }
 
 // ── OpenAI Responses API（/v1/responses）──────────────
