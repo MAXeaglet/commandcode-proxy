@@ -111,6 +111,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd } = {}) {
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
       CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
       CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
+      CC_VERSION_REFRESH_MS: '0',        // 不访问 npm registry（版本刷新测试自行覆盖）
       ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
