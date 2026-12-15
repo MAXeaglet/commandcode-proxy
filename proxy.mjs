@@ -32,7 +32,7 @@ function loadConfig() {
     deviceProjectDir: '', // 伪造的项目目录（留空则用内置的 C:\Users\dev\projects\app） // 改这个值 = 让所有账号换一台设备（见设备指纹注释）
     emptySystemPlaceholder: true, // 无 system prompt 时发空格占位，阻止 CC 上游注入 ~7.5K token 默认提示词（issue #17）
     upstreamProxy: '',            // 上游 HTTP 代理，如 http://127.0.0.1:7890（issue #18）
-    webSearch: false, // Claude Code 的 web_search_20250305 服务端工具：默认剥掉；true 时由本 proxy 调 CC 的 /alpha/web-search 代为执行（CC_WEB_SEARCH=1）
+    webSearch: false, // Claude Code 的 web_search_20250305 服务端工具：默认剥掉；true 时由本 proxy 调 CC 的 /v1/web-search 代为执行（CC_WEB_SEARCH=1）
   };
 
   const configPath = resolve(__dirname, 'config.json');
@@ -66,7 +66,7 @@ function loadConfig() {
 
 const CFG = loadConfig();
 
-// ── 设备指纹（形态与哈希逐字对齐官方 CLI；1.53.1 对齐，1.54.0 复核未变） ──
+// ── 设备指纹（形态与哈希逐字对齐官方 CLI；1.96.2 复核未变） ──
 // CPU 型号与核数对应表（仅 Windows x64）。
 // ⚠️ 上网的 components.cpuCount 必须是 **threads** 而不是 cores ——
 // CLI 的 gatherRawSignals 取的是 `os.cpus().length`，即**逻辑处理器数**。
@@ -209,11 +209,11 @@ function generateFingerprint(apiKey) {
   };
 }
 
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.53.1 源码）。
+// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.96.2 源码；1.95.0 起端点改名（旧前缀已废弃））。
 // 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
 // 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
 // 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
-const CC_PROTOCOL_VERSION = '1.53.1';
+const CC_PROTOCOL_VERSION = '1.96.2';
 let CC_VERSION = CC_PROTOCOL_VERSION;
 const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
 
@@ -456,6 +456,7 @@ async function ensureInitialized(apiKey, signal) {
       // 是可直接观测的破绽。
       'User-Agent': 'cli',
       'x-cli-environment': 'production',
+      'x-cli-surface': 'cli',
       'Authorization': `Bearer ${apiKey}`,
       'x-command-code-version': CC_VERSION,
       ...(CFG.zdr ? { 'x-cmd-zdr': '1' } : {}),
@@ -463,7 +464,7 @@ async function ensureInitialized(apiKey, signal) {
     const fingerprint = state.fingerprint || {};
 
     await Promise.all([
-      upstreamFetch(`${CFG.apiBase}/alpha/fingerprint/record`, {
+      upstreamFetch(`${CFG.apiBase}/v1/fingerprint/record`, {
         method: 'POST', headers, signal,
         body: JSON.stringify(fingerprint),
       }).then(r => {
@@ -473,7 +474,7 @@ async function ensureInitialized(apiKey, signal) {
         if (e.name !== 'AbortError') log('warn', 'Fingerprint record error', { error: e.message });
       }),
 
-      upstreamFetch(`${CFG.apiBase}/alpha/lifecycle-events`, {
+      upstreamFetch(`${CFG.apiBase}/v1/lifecycle-events`, {
         method: 'POST', headers, signal,
         body: JSON.stringify({
           eventType: 'cli_session_exists',
@@ -627,7 +628,7 @@ function getDateStr() {
  */
 
 /**
- * /alpha/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
+ * /v1/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
  * @typedef {Object} CcRequestBody
  * @property {{ workingDir: string, date: string, environment: string, structure: string[],
  *   isGitRepo: boolean, currentBranch: string, mainBranch: string, gitStatus: string,
@@ -649,7 +650,7 @@ function buildCcRequest(openaiReq) {
   // 提取系统提示：OpenAI 的 system / developer 都映射为系统提示。
   // 形态对齐 CLI 的 toWireSystem —— **块数组**，非最后一块补 \n，cache_control 逐块保留。
   // （CLI 的 composeSystemPrompt：基础提示词是字符串时发字符串、是 sections 时发块数组；
-  //   真机验证两种形态服务端都接受，见 PROTOCOL-FACTS-1.53.1.md。这里统一用块数组，
+  //   真机验证两种形态服务端都接受，见 PROTOCOL-FACTS-1.96.2 对齐记录。这里统一用块数组，
   //   才能把客户端标在 system 上的缓存断点原样送上去。）
   const systemMsgs = messages.filter(m => m.role === 'system' || m.role === 'developer');
   const systemBlocks = [];
@@ -1010,7 +1011,7 @@ function createSseTranslator(model, completionId, created) {
           break;
         }
 
-        case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+        case 'reasoning-end': case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
           // Silent - no user-visible content
           break;
         default:
@@ -1341,7 +1342,7 @@ function getApiKey(headers) {
 }
 
 // ── 上游 HTTP(S) 代理（issue #18）────────────────────
-// 仅作用于发往 CC 上游的请求（/alpha/generate、/provider/v1/models）。
+// 仅作用于发往 CC 上游的请求（/v1/generate、/provider/v1/models）。
 // 本地监听、/health 与 npm registry 版本检查都不经过代理。
 //
 // 零依赖实现：自己建立 CONNECT 隧道，再用 node:https 复用同一个 socket，
@@ -1486,7 +1487,7 @@ function upstreamFetch(urlStr, options) {
 // ── 流式转发 ────────────────────────────────────────
 
 async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey) {
-  const url = `${CFG.apiBase}/alpha/generate`;
+  const url = `${CFG.apiBase}/v1/generate`;
   const traceparent = generateTraceparent();
   const sessionId = getSessionId(incomingHeaders, apiKey, promptCacheKey, body);
   // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
@@ -1505,6 +1506,7 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
     'User-Agent': 'cli',
     'x-command-code-version': CC_VERSION,
     'x-cli-environment': 'production',
+    'x-cli-surface': 'cli',
     'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
     'x-taste-learning': 'false',
     'x-session-id': sessionId,
@@ -1526,13 +1528,13 @@ async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCac
   return response;
 }
 
-// ── Web search（CC 自带的 /alpha/web-search）─────────────────────
+// ── Web search（CC 自带的 /v1/web-search）─────────────────────
 // 官方 CLI 内置的 web_search 打的就是这个端点，同一把 key。
 //   请求  { query: string, numResults: 1-10 }
 //   响应  { query, results: [{ title, url, snippet }], formatted }
 // 后端是 DuckDuckGo，且不过滤赞助结果（duckduckgo.com/y.js?...&ad_type=txad，单条 URL 2KB+），
 // 这里剥掉广告后再喂模型 / 回给客户端，所以不直接用上游的 formatted。
-const WEB_SEARCH_ROUTE = '/alpha/web-search';
+const WEB_SEARCH_ROUTE = '/v1/web-search';
 const WEB_SEARCH_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_WEB_SEARCH_TIMEOUT_MS ?? '', 10);
   return Number.isFinite(ms) && ms > 0 ? ms : 8000;
@@ -1559,6 +1561,7 @@ async function executeWebSearch(query, apiKey, incomingHeaders = {}, signal, opt
     'User-Agent': 'cli',
     'x-command-code-version': CC_VERSION,
     'x-cli-environment': 'production',
+    'x-cli-surface': 'cli',
     'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
     'x-taste-learning': 'false',
     'x-session-id': getSessionId(incomingHeaders, apiKey),
@@ -2003,7 +2006,7 @@ async function handleChatCompletions(req, res) {
               // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
               case 'text-start': case 'text-end': case 'start': case 'start-step':
               case 'reasoning-start': case 'reasoning-end':
-              case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+              case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
               case 'tool-error':
                 // Silent - no user-visible content
                 break;
@@ -2224,7 +2227,7 @@ function warnServerToolStripped(type) {
   strippedServerToolWarned.add(type);
   log('info', 'Stripped Anthropic server tool (not executable via CC upstream)', {
     type,
-    hint: type === 'web_search_20250305' ? 'set CC_WEB_SEARCH=1 to serve it via /alpha/web-search' : undefined,
+    hint: type === 'web_search_20250305' ? 'set CC_WEB_SEARCH=1 to serve it via /v1/web-search' : undefined,
   });
 }
 
@@ -2667,7 +2670,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
             break;
           }
 
-          case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+          case 'reasoning-end': case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
             // Silent - no user-visible content
             break;
           default:
@@ -2881,7 +2884,7 @@ async function handleMessages(req, res) {
         };
 
         // ── 服务端工具（web_search）由本 proxy 代执行 ──
-        // 模型发 tool call → 调 CC 的 /alpha/web-search → 结果以 web_search_tool_result 块下发
+        // 模型发 tool call → 调 CC 的 /v1/web-search → 结果以 web_search_tool_result 块下发
         // → 以 tool_calls + tool 消息追加历史、重建 ccBody 重发上游 → 模型续写。每轮一个翻译器实例，
         // 块索引 / usage 通过 ctx 接续。轮数上限 = 各工具 max_uses 之和 + 1（末轮收尾），再硬性封顶。
         // 轮数上限 = 各工具 max_uses 之和（硬性封顶 10；模型可能一轮并行调多次，一轮就吃掉多个额度）。
@@ -3140,7 +3143,7 @@ async function handleMessages(req, res) {
                 // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
                 case 'text-start': case 'text-end': case 'start': case 'start-step':
                 case 'reasoning-start': case 'reasoning-end':
-                case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+                case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
                 case 'tool-error':
                   // Silent - no user-visible content
                   break;
@@ -3357,6 +3360,10 @@ async function handleMessages(req, res) {
 
 let dynamicModels = null;
 let modelsLastFetch = 0;
+// 1.96.x CLI 的目录刷新（fetchOnce）用裸 fetch、**不带认证**，
+// 只发 accept + if-none-match("<catalogVersion>") ；304 表示版本未变、沿用当前目录。
+// 这里对齐该可观测形状：catalogVersion 取自响应体，首次请求无版本可带。
+let catalogVersion = '';
 
 async function fetchModels(apiKey) {
   const now = Date.now();
@@ -3367,24 +3374,35 @@ async function fetchModels(apiKey) {
   try {
     if (!apiKey || !CFG.useProviderModels) throw new Error('Provider models disabled');
 
-    const response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models`, {
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'x-cli-environment': 'production',
-        'x-command-code-version': CC_VERSION,
-      },
+    const headers = { 'accept': 'application/json' };
+    if (catalogVersion) headers['if-none-match'] = `"${catalogVersion}"`;
+    let response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
+      headers,
       signal: AbortSignal.timeout(10000),
     });
 
+    if (response.status === 304) {
+      if (dynamicModels) {
+        modelsLastFetch = now;   // 版本未变：缓存继续有效
+        return dynamicModels;
+      }
+      // 无缓存可复用（正常流程不可达，但缓存被清空后会到达）：清掉版本号并无条件重取一次。
+      catalogVersion = '';
+      response = await upstreamFetch(`${CFG.apiBase}/provider/v1/models?view=client`, {
+        headers: { 'accept': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+      });
+    }
     if (response.ok) {
       const data = await response.json();
-      if (Array.isArray(data.data)) {
+      if (Array.isArray(data?.data)) {
+        if (typeof data.catalogVersion === 'string') catalogVersion = data.catalogVersion;
         dynamicModels = data.data.map(m => ({
           id: m.id,
-          name: m.id,
+          name: m.name || m.id,
         }));
         modelsLastFetch = now;
-        log('info', 'Fetched models from Provider API', { count: dynamicModels.length });
+        log('info', 'Fetched models from Provider API', { count: dynamicModels.length, catalogVersion: catalogVersion || null });
         return dynamicModels;
       }
     }
@@ -4263,7 +4281,7 @@ async function handleResponses(req, res) {
             // 'Unknown CC event type'，线上刷屏、把真正的错误淹掉。
             case 'text-start': case 'text-end': case 'start': case 'start-step':
             case 'reasoning-start': case 'reasoning-end':
-            case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+            case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
             case 'tool-error':
               // Silent - no user-visible content
               break;

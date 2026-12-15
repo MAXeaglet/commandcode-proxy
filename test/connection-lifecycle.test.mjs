@@ -71,7 +71,14 @@ test('message 里的 "<NNN>" 前缀优先于 statusCode（对齐 CLI 的取值�
 // 一个静默列表都没有，每个响应刷十来条 warn，真正的错误被淹没。
 
 test('标准 NDJSON 序列不产生任何 Unknown CC event type 警告（三协议 × 流式/非流式）', async () => {
-  const s = await setup();
+  const s = await setup({ ndjson: [
+    '{"type":"text-start"}',
+    '{"type":"cache-write-tokens","cacheWriteTokens":42}',
+    '{"type":"text-delta","text":"hello"}',
+    '{"type":"text-end"}',
+    '{"type":"finish-step","finishReason":"stop","usage":{"inputTokens":9,"outputTokens":3}}',
+    '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":9,"outputTokens":3,"cachedInputTokens":0}}',
+  ] });
   try {
     const msg = { model: 'm', max_tokens: 50, messages: [{ role: 'user', content: 'hi' }] };
     await (await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, AUTH)).text();
@@ -96,13 +103,13 @@ test('标准 NDJSON 序列不产生任何 Unknown CC event type 警告（三协�
 // 判别方式：客户端必须能**完整读到**已产生的 delta 与超时错误事件。
 // destroy 会让这条读挂掉（ECONNRESET / terminated），end 则正常收束。
 
-/** 一个只在 /alpha/generate 上"发一半就挂住"的上游；其余路由正常应答。 */
+/** 一个只在 /v1/generate 上"发一半就挂住"的上游；其余路由正常应答。 */
 async function startStallingUpstream() {
   const port = await allocPort();
   const server = http.createServer((req, res) => {
     req.on('data', () => {});
     req.on('end', () => {
-      if (req.url !== '/alpha/generate') {
+      if (req.url !== '/v1/generate') {
         // 预请求（fingerprint / lifecycle）必须正常应答，否则代理会卡在初始化上
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{}');

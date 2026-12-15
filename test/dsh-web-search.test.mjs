@@ -48,11 +48,11 @@ function scriptedUpstream(rounds) {
   return {
     env: { CC_WEB_SEARCH: '1' },
     onRequest(req, res) {
-      if (req.url === '/alpha/generate') {
+      if (req.url === '/v1/generate') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         for (const l of rounds[Math.min(gen++, rounds.length - 1)]) res.write(l + '\n');
         res.end();
-      } else if (req.url === '/alpha/web-search') {
+      } else if (req.url === '/v1/web-search') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(SEARCH_RESPONSE));
       }
@@ -152,13 +152,13 @@ test('dsh 形状：非流式搜索请求 → 200，content 里有 web_search_too
 
     // 上游侧：两轮 generate，第 1 轮带真实 schema 的 web_search，第 2 轮带 tool-call → tool-result
     assert.equal(s.mock.generateCount(), 2);
-    const gens = s.mock.seen.filter(x => x.url === '/alpha/generate');
+    const gens = s.mock.seen.filter(x => x.url === '/v1/generate');
     const first = JSON.parse(gens[0].raw).params;
     assert.ok(first.tools.some(t => t.name === 'web_search' && t.input_schema?.properties?.query));
     const second = JSON.stringify(JSON.parse(gens[1].raw).params.messages);
     assert.ok(second.includes('"toolCallId":"call_dsh"') && second.includes('tool-result') && second.includes('deepseek-ai/deepseek-harness'));
 
-    const searchReqs = s.mock.seen.filter(x => x.url === '/alpha/web-search');
+    const searchReqs = s.mock.seen.filter(x => x.url === '/v1/web-search');
     assert.equal(searchReqs.length, 1);
     assert.equal(JSON.parse(searchReqs[0].raw).query, 'deepseek harness release');
     assert.equal(searchReqs[0].headers['authorization'], 'Bearer user_test');
@@ -178,7 +178,7 @@ test('dsh 形状：max_uses=1 且模型两轮都要搜 → 第二次是 max_uses
     // content 是对象不是数组，这里会抛 TypeError。Anthropic 官方的 web_search_tool_result_error 也是
     // 同样的对象形态，所以这是 dsh 自己的解析缺口，不是代理该兜的；记录下来便于日后对照。
     assert.throws(() => mapAnthropicResponse(body), TypeError);
-    assert.equal(s.mock.seen.filter(x => x.url === '/alpha/web-search').length, 1);
+    assert.equal(s.mock.seen.filter(x => x.url === '/v1/web-search').length, 1);
   } finally { await s.close(); }
 });
 

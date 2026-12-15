@@ -1,5 +1,5 @@
 // Anthropic 服务端工具 web_search_20250305 由本 proxy 代执行（CC_WEB_SEARCH=1）：
-// 模型 tool-call → /alpha/web-search → server_tool_use + web_search_tool_result 块
+// 模型 tool-call → /v1/web-search → server_tool_use + web_search_tool_result 块
 // → 以 tool_calls / tool 消息追加历史重发上游 → 模型续写。全部走 mock 上游，不需要真 key。
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -35,7 +35,7 @@ const ROUND_READ = nd(
   { type: 'finish', finishReason: 'tool-calls', totalUsage: { inputTokens: 50, outputTokens: 5, cachedInputTokens: 0 } },
 );
 
-// 真实 /alpha/web-search 的形状（DDG 后端，含一条赞助结果）
+// 真实 /v1/web-search 的形状（DDG 后端，含一条赞助结果）
 const SEARCH_RESPONSE = {
   query: 'deepseek v4 flash',
   results: [
@@ -56,15 +56,15 @@ function json(res, obj, status = 200) {
   res.end(JSON.stringify(obj));
 }
 
-// 按 /alpha/generate 的调用序号回放不同脚本；/alpha/web-search 返回固定结果（或自定义 handler）
+// 按 /v1/generate 的调用序号回放不同脚本；/v1/web-search 返回固定结果（或自定义 handler）
 function scriptedUpstream(rounds, search = SEARCH_RESPONSE, env = {}) {
   let gen = 0;
   return {
     env: { CC_WEB_SEARCH: '1', ...env },
     onRequest(req, res) {
-      if (req.url === '/alpha/generate') {
+      if (req.url === '/v1/generate') {
         sse(res, rounds[Math.min(gen++, rounds.length - 1)]);
-      } else if (req.url === '/alpha/web-search') {
+      } else if (req.url === '/v1/web-search') {
         if (typeof search === 'function') search(req, res); else json(res, search);
       }
       // 其余（fingerprint / lifecycle）落到 helpers 默认 200
@@ -145,7 +145,7 @@ test('web_search：模型调用 → 代执行 → server_tool_use + web_search_t
     assert.ok(wsTool && wsTool.input_schema.properties.query, 'web_search 要有真实 schema');
     assert.ok(second.params.tools.some(t => t.name === 'Read'), '普通工具照常');
 
-    const searchReqs = s.mock.seen.filter(x => x.url === '/alpha/web-search');
+    const searchReqs = s.mock.seen.filter(x => x.url === '/v1/web-search');
     assert.equal(searchReqs.length, 1);
     const sb = JSON.parse(searchReqs[0].raw);
     assert.equal(sb.query, 'deepseek v4 flash');
@@ -219,7 +219,7 @@ test('web_search 非流式：同一套循环，thinking/text/server_tool_use/web
     assert.ok(wire.includes('need fresh info') && wire.includes('Let me search.'));
     assert.ok(wire.includes('tool-result') && wire.includes('DeepSeek | Into the Unknown'));
     assert.ok(!wire.includes('duckduckgo.com/y.js'), '广告不能喂给模型');
-    const searchReqs = s.mock.seen.filter(x => x.url === '/alpha/web-search');
+    const searchReqs = s.mock.seen.filter(x => x.url === '/v1/web-search');
     assert.equal(searchReqs.length, 1);
     assert.equal(searchReqs[0].headers['authorization'], 'Bearer user_test', '用同一把 key');
   } finally { await s.close(); }
@@ -256,12 +256,12 @@ test('web_search 非流式：超过 max_uses → 错误结果块、不再打搜�
     assert.equal(results.length, 2);
     assert.ok(Array.isArray(results[0].content), '第一次是真结果');
     assert.deepEqual(results[1].content, { type: 'web_search_tool_result_error', error_code: 'max_uses_exceeded' });
-    assert.equal(s.mock.seen.filter(x => x.url === '/alpha/web-search').length, 1, '超额不再打搜索端点');
+    assert.equal(s.mock.seen.filter(x => x.url === '/v1/web-search').length, 1, '超额不再打搜索端点');
     assert.equal(body.stop_reason, 'end_turn');
     assert.deepEqual(body.usage.server_tool_use, { web_search_requests: 1 });
     assert.equal(body.usage.output_tokens, 7 + 7 + 11, '三轮 output 汇总');
 
-    const gens = s.mock.seen.filter(x => x.url === '/alpha/generate');
+    const gens = s.mock.seen.filter(x => x.url === '/v1/generate');
     assert.equal(gens.length, 3);
     const secondReq = JSON.parse(gens[1].raw).params;
     assert.ok(!(secondReq.tools || []).some(t => t.name === 'web_search'), '额度用完后 web_search 要从工具定义里移除');
@@ -321,7 +321,7 @@ test('web_search：开启后普通客户端工具照常 tool_use / stop_reason=t
 
 // ── 额度 / 失败 ────────────────────────────────────────────
 
-test('web_search：超过 max_uses → max_uses_exceeded 错误块、不再打 /alpha/web-search、末轮禁工具、流正常收尾', async () => {
+test('web_search：超过 max_uses → max_uses_exceeded 错误块、不再打 /v1/web-search、末轮禁工具、流正常收尾', async () => {
   const ROUND1b = ROUND1.map(l => l.replace('"call_1"', '"call_2"'));
   const s = await setup(scriptedUpstream([ROUND1, ROUND1b, ROUND2]));
   try {
@@ -334,12 +334,12 @@ test('web_search：超过 max_uses → max_uses_exceeded 错误块、不再打 /
     assert.equal(results.length, 2);
     assert.ok(Array.isArray(results[0].content), '第一次是真结果');
     assert.deepEqual(results[1].content, { type: 'web_search_tool_result_error', error_code: 'max_uses_exceeded' });
-    assert.equal(s.mock.seen.filter(x => x.url === '/alpha/web-search').length, 1, '超额不再打搜索端点');
+    assert.equal(s.mock.seen.filter(x => x.url === '/v1/web-search').length, 1, '超额不再打搜索端点');
     assert.equal(count(events, 'message_stop'), 1);
     const delta = events.find(e => e.event === 'message_delta').data;
     assert.deepEqual(delta.usage.server_tool_use, { web_search_requests: 1 });
 
-    const gens = s.mock.seen.filter(x => x.url === '/alpha/generate');
+    const gens = s.mock.seen.filter(x => x.url === '/v1/generate');
     assert.equal(gens.length, 3);
     // CC 的 tool_choice 没有 none（真机 400：expected "auto"|"any"|"tool"），额度用完靠把工具移出定义
     const secondReq = JSON.parse(gens[1].raw).params;
@@ -367,7 +367,7 @@ test('web_search：工具已移出定义模型仍持续调用 → 本地补错�
   } finally { await s.close(); }
 });
 
-test('web_search：/alpha/web-search 返回 5xx → unavailable 错误块，模型仍能拿到错误并收尾', async () => {
+test('web_search：/v1/web-search 返回 5xx → unavailable 错误块，模型仍能拿到错误并收尾', async () => {
   const s = await setup(scriptedUpstream([ROUND1, ROUND2], (req, res) => json(res, { error: 'boom' }, 500)));
   try {
     const { events } = await messagesStream(s, {
@@ -460,7 +460,7 @@ test('web_search：一轮并行两次调用 → 两次都执行、两个结果�
     assert.equal(calls.length, 2);
     assert.equal(results.length, 2);
     assert.deepEqual(results.map(r => r.content_block.tool_use_id).sort(), calls.map(c => c.content_block.id).sort(), '结果块与调用块一一配对');
-    assert.equal(s.mock.seen.filter(x => x.url === '/alpha/web-search').length, 2);
+    assert.equal(s.mock.seen.filter(x => x.url === '/v1/web-search').length, 2);
     assert.deepEqual(events.find(e => e.event === 'message_delta').data.usage.server_tool_use, { web_search_requests: 2 });
     assert.equal(count(events, 'message_stop'), 1);
     const second = s.mock.lastGenerate().body;
@@ -488,6 +488,6 @@ test('web_search：并行调用一次吃光额度（max_uses=2）→ 下一轮�
     const second = s.mock.lastGenerate().body.params;
     assert.ok(!second.tools.some(t => t.name === 'web_search'), '额度吃光 → web_search 移出定义');
     assert.ok(second.tools.some(t => t.name === 'Read'), '客户端工具不受影响');
-    assert.equal(s.mock.seen.filter(x => x.url === '/alpha/web-search').length, 2);
+    assert.equal(s.mock.seen.filter(x => x.url === '/v1/web-search').length, 2);
   } finally { await s.close(); }
 });

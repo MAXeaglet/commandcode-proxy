@@ -20,7 +20,7 @@ const OK_LINES = [
 
 /**
  * 一个可编排行为的 CC 上游 mock。
- * script 是「第 N 次 /alpha/generate 该怎么做」的数组，超出长度则重复最后一项：
+ * script 是「第 N 次 /v1/generate 该怎么做」的数组，超出长度则重复最后一项：
  *   'ok'              正常吐完（下游应看到 recovered）
  *   'cut-before-byte' 写一个内部事件后 RST —— 代理尚未向下游写过任何字节
  *   'cut-after-byte'  先吐一个 text-delta（代理已转发给下游）再 RST
@@ -36,7 +36,7 @@ async function startFlakyUpstream(script) {
   const server = http.createServer((req, res) => {
     req.on('data', () => {});
     req.on('end', () => {
-      if (req.url !== '/alpha/generate') {
+      if (req.url !== '/v1/generate') {
         // 指纹 / lifecycle / models 等辅助端点：一律空成功
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"data":[]}');
