@@ -1193,20 +1193,37 @@ const CC_STATUS_MAP = {
 };
 
 function mapCcError(ccStatus, ccBody) {
-  const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
+  let mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
   let message = `CC API error (${ccStatus})`;
   let code = null;
+  let minVersion = null;
+  let docs = null;
 
   if (ccBody) {
     try {
       const parsed = JSON.parse(ccBody);
       message = parsed.error?.message || parsed.message || message;
-      // 上游错误体：{"success":false,"error":{"code":"BAD_REQUEST"|"USAGE_EXCEEDED",...}}
-      // code 是上游的机器可读错误分类（BAD_REQUEST / USAGE_EXCEEDED 等），透出来便于下游 SDK 与运维判定
+      // 上游错误体：{"success":false,"error":{"code":"BAD_REQUEST"|"USAGE_EXCEEDED"|"upgrade_required",...}}
+      // code 是上游的机器可读错误分类（BAD_REQUEST / USAGE_EXCEEDED / upgrade_required 等），透出来便于下游 SDK 与运维判定
       code = parsed.error?.code || parsed.code || null;
+      minVersion = parsed.error?.minVersion || parsed.minVersion || null;
+      docs = parsed.error?.docs || parsed.docs || null;
     } catch {
       message = ccBody.slice(0, 200) || message;
     }
+  }
+
+  // 上游 403 upgrade_required 表示 CLI 版本过低，而非 API key 鉴权失败（issue #76）：
+  // 保留 403 并透出 code / minVersion / docs，避免被误映成 401 authentication_error。
+  if (ccStatus === 403 && code === 'upgrade_required') {
+    const extra = { code, ...(minVersion ? { minVersion } : {}), ...(docs ? { docs } : {}) };
+    return {
+      status: 403,
+      code,
+      minVersion,
+      docs,
+      body: { error: { message, type: 'upgrade_required', ...extra } },
+    };
   }
 
   // CC 429 响应可能带 retry-after
@@ -1227,6 +1244,8 @@ function mapCcError(ccStatus, ccBody) {
 function mapCcEventError(event) {
   const message = event.error?.message || event.message || 'Unknown CC error';
   const code = event.error?.code || event.code || null;
+  const minVersion = event.error?.minVersion || event.minVersion || null;
+  const docs = event.error?.docs || event.docs || null;
   // 上游 error 事件除了 message 还可能自带 statusCode / isRetryable ——
   // CLI 的 readStreamErrorEvent 读的正是这两个字段，取值链是
   //   parseEmbeddedErrorJSON(message)?.status ?? error.statusCode ?? null
@@ -1239,6 +1258,18 @@ function mapCcEventError(event) {
     : (Number.isInteger(event.error?.statusCode) ? event.error.statusCode : null);
   const ccStatus = reportedStatus ?? 502;
   const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
+
+  if (ccStatus === 403 && code === 'upgrade_required') {
+    const extra = { code, ...(minVersion ? { minVersion } : {}), ...(docs ? { docs } : {}) };
+    return {
+      status: 403,
+      code,
+      minVersion,
+      docs,
+      reportedStatus,
+      body: { error: { message, type: 'upgrade_required', ...extra } },
+    };
+  }
 
   // 与 mapCcError 保持一致：终态为 429 时带上 retry_after，
   // 否则客户端 SDK 拿不到退避提示（402 也映射成 429，一视同仁）
@@ -1799,7 +1830,12 @@ async function handleChatCompletions(req, res) {
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error', { status: ccResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
+      log('error', 'CC API error', {
+        status: ccResponse.status, code: mapped.code,
+        ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+        ...(mapped.docs ? { docs: mapped.docs } : {}),
+        body: summarizeUpstreamError(errorText),
+      });
       sendJSON(res, mapped.status, mapped.body);
       return;
     }
@@ -2781,8 +2817,8 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
   }
 }
 
-function sendAnthropicError(res, status, type, message, retryAfter) {
-  const body = { type: 'error', error: { type, message } };
+function sendAnthropicError(res, status, type, message, retryAfter, extra = null) {
+  const body = { type: 'error', error: { type, message, ...(extra || {}) } };
   const headers = { 'Content-Type': 'application/json' };
   if (retryAfter !== undefined) {
     body.retry_after = retryAfter;
@@ -2834,8 +2870,16 @@ async function handleMessages(req, res) {
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error (Anthropic)', { status: ccResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
-      sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message);
+      log('error', 'CC API error (Anthropic)', {
+        status: ccResponse.status, code: mapped.code,
+        ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+        ...(mapped.docs ? { docs: mapped.docs } : {}),
+        body: summarizeUpstreamError(errorText),
+      });
+      const extra = mapped.code === 'upgrade_required'
+        ? { code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), ...(mapped.docs ? { docs: mapped.docs } : {}) }
+        : null;
+      sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, extra);
       return;
     }
 
@@ -3812,8 +3856,8 @@ function buildResponsesObject(responseId, model, created, fullText, thinkingText
   };
 }
 
-function sendResponsesError(res, status, type, message, retryAfter) {
-  const body = { error: { message, type, code: null, param: null } };
+function sendResponsesError(res, status, type, message, retryAfter, extra = null) {
+  const body = { error: { message, type, code: null, param: null, ...(extra || {}) } };
   if (retryAfter !== undefined) body.retry_after = retryAfter;
   sendJSON(res, status, body);
 }
@@ -4114,8 +4158,16 @@ async function handleResponses(req, res) {
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error', { status: ccResponse.status, path: '/v1/responses', code: mapped.code, body: summarizeUpstreamError(errorText) });
-      sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after);
+      log('error', 'CC API error', {
+        status: ccResponse.status, path: '/v1/responses', code: mapped.code,
+        ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+        ...(mapped.docs ? { docs: mapped.docs } : {}),
+        body: summarizeUpstreamError(errorText),
+      });
+      const extra = mapped.code === 'upgrade_required'
+        ? { code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), ...(mapped.docs ? { docs: mapped.docs } : {}) }
+        : null;
+      sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, extra);
       return;
     }
 
