@@ -209,37 +209,74 @@ function generateFingerprint(apiKey) {
   };
 }
 
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.96.2 源码；1.95.0 起端点改名（旧前缀已废弃））。
-// 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
-// 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
-// 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
-const CC_PROTOCOL_VERSION = '1.96.2';
-let CC_VERSION = CC_PROTOCOL_VERSION;
-const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
+// ── CC CLI 版本：启动拉取 + 每 24 小时刷新 ─────────────
+// x-command-code-version 与 lifecycle.cliVersion 跟随 npm 上 command-code 的最新版：
+// 启动立即拉一次，之后按 CC_VERSION_REFRESH_MS（默认 24h）刷新。拉取失败或返回
+// 非法版本时保留当前值，不阻塞启动与请求。CC_VERSION 可固定版本并关闭自动拉取。
+// 协议形状以本仓库已对齐的 command-code@1.96.2 为基线（1.95.0 起端点改用 /v1/ 前缀）；
+// 自动更新只改版本号，若新版本带来协议变化，需要按新包复核实现。
+const CC_FALLBACK_VERSION = '1.96.2';
+const CC_VERSION_REFRESH_MS = (() => {
+  const ms = Number.parseInt(process.env.CC_VERSION_REFRESH_MS ?? '', 10);
+  return Number.isFinite(ms) && ms >= 0 ? ms : 24 * 60 * 60 * 1000; // 0 = 关闭启动拉取与定时刷新
+})();
+const CC_VERSION_URLS = (() => {
+  const custom = (process.env.CC_VERSION_URL || '').trim();
+  return custom ? [custom] : [
+    'https://registry.npmjs.org/command-code/latest',
+    'https://registry.npmmirror.com/command-code/latest',
+  ];
+})();
+const CC_VERSION_PIN = (process.env.CC_VERSION || '').trim() || null;
+const CC_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+let CC_VERSION = CC_VERSION_PIN || CC_FALLBACK_VERSION;
 
-// ── 协议漂移检测（只告警，不改版本号） ─────────────
-// 上游 CLI 更新可能带来协议变化。这里只负责提醒「该重新读包对齐了」，
-// 绝不会把 x-command-code-version 改成一个我们并未实现的版本。
-async function checkProtocolDrift() {
-  try {
-    const url = 'https://registry.npmjs.org/command-code/latest';
-    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-    if (!res.ok) throw new Error(`npm responded with ${res.status}`);
-    const pkg = await res.json();
-    const latest = typeof pkg?.version === 'string' ? pkg.version : null;
-    if (latest && latest !== CC_PROTOCOL_VERSION) {
-      log('warn', 'CC CLI version drift: protocol may have changed, re-align from the npm package', {
-        implemented: CC_PROTOCOL_VERSION, latest,
+async function fetchLatestCCVersion() {
+  let lastError = null;
+  for (const url of CC_VERSION_URLS) {
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(10000),
       });
-    } else if (latest) {
-      log('info', 'CC CLI version in sync', { version: latest });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const pkg = await res.json();
+      const latest = typeof pkg?.version === 'string' ? pkg.version.trim() : '';
+      if (!CC_VERSION_RE.test(latest)) {
+        throw new Error(`invalid version: ${JSON.stringify(pkg?.version)}`);
+      }
+      return { latest, url };
+    } catch (e) {
+      lastError = e;
     }
-  } catch (e) {
-    log('warn', 'CC version check failed', { error: e.message });
   }
+  throw lastError || new Error('no version endpoints configured');
 }
-checkProtocolDrift(); // 启动时立即检查
-setInterval(checkProtocolDrift, CC_VERSION_REFRESH_MS);
+
+function refreshCCVersion() {
+  if (CC_VERSION_PIN || CC_VERSION_REFRESH_MS === 0) return Promise.resolve();
+  return fetchLatestCCVersion().then(({ latest, url }) => {
+    const previous = CC_VERSION;
+    CC_VERSION = latest;
+    if (latest !== previous) {
+      log('info', 'CC CLI version updated from npm', { version: latest, previous, source: url });
+    } else {
+      log('info', 'CC CLI version is current', { version: latest, source: url });
+    }
+  }).catch((e) => {
+    log('warn', 'CC version fetch failed, keeping current', {
+      version: CC_VERSION, error: e?.message || String(e),
+    });
+  });
+}
+
+if (CC_VERSION_PIN) {
+  log('info', 'CC CLI version pinned by CC_VERSION', { version: CC_VERSION });
+} else if (CC_VERSION_REFRESH_MS > 0) {
+  refreshCCVersion(); // 启动时立即拉取（异步，不阻塞监听）
+  const ccVersionTimer = setInterval(refreshCCVersion, CC_VERSION_REFRESH_MS);
+  ccVersionTimer.unref?.();
+}
 
 // 请求体大小上限：默认 100MB，可用环境变量 CC_MAX_BODY_MB 覆盖（正整数，单位 MB）。
 // 默认值保持 100MB（573e260 为修 issue #7 设定）——不要下调，理由是有实际证据的：
@@ -4460,6 +4497,7 @@ server.listen(CFG.port, CFG.host, () => {
     url: `http://${CFG.host}:${CFG.port}`,
     api: CFG.apiBase,
     models: MODELS.length,
+    ccVersion: CC_VERSION,
     session: 'content-derived x-session-id',
     zdr: CFG.zdr ? 'enabled (x-cmd-zdr: 1 on generation/init requests)' : 'off (CMD_ZDR=1 or per-request x-cmd-zdr: 1 to enable)',
     emptySystemPlaceholder: CFG.emptySystemPlaceholder ? 'on (space placeholder for requests without system prompt, issue #17)' : 'off',

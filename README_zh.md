@@ -4,7 +4,7 @@
 
 将 Command Code API 转换为 OpenAI / Anthropic 兼容接口的反代代理。单文件，零外部依赖。
 
-逐条对齐官方 npm 包源码（`command-code@1.96.2`；`dist/cli.mjs` 只是压缩、**没有混淆**）。上游 npm 走到更高版本时代理只打**漂移告警**，不会静默改版本号（见[反检测](#反检测)）。
+逐条对齐官方 npm 包源码（`command-code@1.96.2`；`dist/cli.mjs` 只是压缩、**没有混淆**）。CLI 版本号在启动时从 npm registry 拉取，并每 24 小时自动刷新（兜底 `1.96.2`；可用 `CC_VERSION` 固定、`CC_VERSION_REFRESH_MS` 调间隔、`CC_VERSION_URL` 换源，见[环境变量](#环境变量)）。
 
 **完整功能**：OpenAI Chat Completions / **Responses API（`/v1/responses`）** + Anthropic Messages API | 流式/非流式输出 | 工具调用 (tool_use) | 多模态图片输入 | 推理强度 (reasoning_effort) | 动态模型列表 | 缓存命中指标 | 设备指纹伪装（per-key 绑定、自动刷新）| `x-api-key` 鉴权（Anthropic SDK）| 客户端断连检测（上游中止）| 零输出防护（非流式 429 / 流式 response.failed）| 连续超时 → 429 自动重试 | 隐私保护日志 | Anthropic 服务端搜索（`web_search_20250305` → Command Code 自带的 `/v1/web-search`，可选开启）
 
@@ -96,6 +96,9 @@ commandcode/
 | `CC_KEEPALIVE_TIMEOUT_MS` | `65000` | 后端 keep-alive 时长（`headersTimeout` 自动 +1s）。**必须大于反代侧的 keepalive_timeout**，见 [keep-alive 时序](#nginx-反代建议) |
 | `CC_WEB_SEARCH` | 关 | `1` 开启：由代理经 Command Code 的 `/v1/web-search` 执行 Anthropic 服务端工具 `web_search_20250305`，见下文「Web search」一节 → `webSearch` |
 | `CC_WEB_SEARCH_TIMEOUT_MS` | `8000` | 单次 `/v1/web-search` 调用超时（毫秒）|
+| `CC_VERSION` | 空 | 固定 `x-command-code-version` / lifecycle `cliVersion` 的版本号；设置后关闭自动拉取 |
+| `CC_VERSION_REFRESH_MS` | `86400000`（24 小时）| 自动拉取最新 `command-code` 版本的间隔；`0` 同时关闭启动拉取与定时刷新 |
+| `CC_VERSION_URL` | npm `command-code/latest`（失败时回退 `registry.npmmirror.com`）| 自定义版本源，返回带 `version` 字段的 JSON |
 
 开启后，代理会在 Command Code 生成请求以及 fingerprint/lifecycle 初始化请求中附加
 `x-cmd-zdr: 1`。npm 版本检查和代理自己的 `/provider/v1/models` 模型目录请求不会附加该
@@ -516,7 +519,7 @@ Anthropic SDK 通过 `x-api-key` 头鉴权——代理已原生支持（无需 `
 | **设备指纹** | 每个 Key 首次请求前发送 `POST /v1/fingerprint/record`；信号值（Windows MachineGuid 形状、真实形状的 MAC、`DESKTOP-xxxxxx` 主机名）由 API key **确定性派生**，并按 CLI 的算法哈希 —— 同一个 key 永远报告同一台设备：重启、内存回收、多实例都一致（用 `CC_FINGERPRINT_SALT` 成批换身份）|
 | **生命周期声明** | Key 初始化时与指纹并行发送 `POST /v1/lifecycle-events`（`cli_session_exists`，metadata `{sessionId, cliVersion, mode, os}`），与生成请求共用 `User-Agent: cli` |
 | **Session ID** | 客户端带了 session 类 header 时直接用（`x-session-id` / `x-claude-code-session-id` / `session_id` / `prompt_cache_key`）；否则**按请求内容确定性派生** —— `sha1(apiKey + model + system + 首个非 user 消息之前的连续 user 文本)` 格式化成 UUID。|
-| **协议版本号** | `x-command-code-version` 报**实际实现的协议版本**（当前 `1.96.2`）；npm 上有新版本只打**漂移告警**，不会静默改版本号 |
+| **版本号** | `x-command-code-version` 与 lifecycle 的 `cliVersion` 跟随 npm 上 `command-code` 的最新版本：启动拉取 + 每 24 小时刷新；拉取失败或返回非法版本时保留当前值。协议基线与兜底 `1.96.2` |
 | **CLI 信封格式** | 9 键：`config / memory / taste / skills / permissionMode / threadId / mode / promptCache / params` |
 | **OpenTelemetry** | `traceparent` (W3C Trace Context) |
 | **环境标识** | `x-cli-environment: production`、`x-taste-learning: "false"`、`User-Agent: cli` |
