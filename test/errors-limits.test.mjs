@@ -105,7 +105,7 @@ test('默认上限放行多模态量级的请求（issue #7 场景，~9MB）', a
 test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释放', async () => {
   // 让上游把请求挂住，以便观察在途名额
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
-    onRequest: async (req, res) => { if (req.url === '/alpha/generate') await new Promise(r => setTimeout(r, 1200)); } });
+    onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));   // 确保第一个已占住名额
@@ -129,7 +129,7 @@ test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释�
 
 test('CC_MAX_INFLIGHT 不限制探活端点', async () => {
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
-    onRequest: async (req, res) => { if (req.url === '/alpha/generate') await new Promise(r => setTimeout(r, 1200)); } });
+    onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));

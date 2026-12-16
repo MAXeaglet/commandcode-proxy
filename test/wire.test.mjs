@@ -1,4 +1,4 @@
-// wire 协议契约：断言发往 CC 上游 /alpha/generate 的请求体形状。
+// wire 协议契约：断言发往 CC 上游 /v1/generate 的请求体形状。
 // 这类断言是挡住「静默丢消息 / 静默改语义」回归的关键 —— 只看 HTTP 状态码看不出来。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ async function wireMessages(proxy, mock, path, body, headers = AUTH) {
   const r = await proxy.post(path, body, headers);
   await r.text();
   const g = mock.lastGenerate();
-  assert.ok(g, '应至少产生一条 /alpha/generate（实际: ' + mock.seen.map(s => s.url).join(',') + '）');
+  assert.ok(g, '应至少产生一条 /v1/generate（实际: ' + mock.seen.map(s => s.url).join(',') + '）');
   return { status: r.status, params: g.body.params, config: g.body.config, headers: g.headers };
 }
 

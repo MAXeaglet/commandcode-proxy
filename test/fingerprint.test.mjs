@@ -23,9 +23,9 @@ test('初始化会发出 fingerprint/record 与 lifecycle-events 两条预请求
   try {
     const seen = await firstRequest(s);
     const paths = seen.map(x => x.url);
-    assert.ok(paths.includes('/alpha/fingerprint/record'), '应发出 fingerprint/record');
-    assert.ok(paths.includes('/alpha/lifecycle-events'), '应发出 lifecycle-events');
-    assert.ok(paths.includes('/alpha/generate'), '应发出 generate');
+    assert.ok(paths.includes('/v1/fingerprint/record'), '应发出 fingerprint/record');
+    assert.ok(paths.includes('/v1/lifecycle-events'), '应发出 lifecycle-events');
+    assert.ok(paths.includes('/v1/generate'), '应发出 generate');
   } finally { await s.close(); }
 });
 
@@ -33,7 +33,7 @@ test('lifecycle 事件类型为 cli_session_exists', async () => {
   const s = await setup();
   try {
     await firstRequest(s);
-    const lc = s.mock.seen.find(x => x.url === '/alpha/lifecycle-events');
+    const lc = s.mock.seen.find(x => x.url === '/v1/lifecycle-events');
     const body = JSON.parse(lc.raw);
     assert.equal(body.eventType, 'cli_session_exists');
   } finally { await s.close(); }
@@ -43,7 +43,7 @@ test('指纹 components 字段集合与 CLI 完全一致（不多不少）', asy
   const s = await setup();
   try {
     await firstRequest(s);
-    const fp = s.mock.seen.find(x => x.url === '/alpha/fingerprint/record');
+    const fp = s.mock.seen.find(x => x.url === '/v1/fingerprint/record');
     const body = JSON.parse(fp.raw);
     const actual = Object.keys(body.components).sort();
     assert.deepEqual(actual, [...CLI_FIELDS].sort(),
@@ -55,7 +55,7 @@ test('指纹 runtime=cli、collectorVersion=1，thumbmark/machineIdHash 为 64 �
   const s = await setup();
   try {
     await firstRequest(s);
-    const body = JSON.parse(s.mock.seen.find(x => x.url === '/alpha/fingerprint/record').raw);
+    const body = JSON.parse(s.mock.seen.find(x => x.url === '/v1/fingerprint/record').raw);
     assert.equal(body.components.runtime, 'cli', 'runtime 必须自称 cli');
     assert.equal(body.components.collectorVersion, 1);
     assert.match(body.thumbmark, /^[0-9a-f]{64}$/, 'thumbmark 应为 sha256 hex');
@@ -69,7 +69,7 @@ test('macHashes 为 2~5 个 hex 串（CLI 的取值区间）', async () => {
   const s = await setup();
   try {
     await firstRequest(s);
-    const body = JSON.parse(s.mock.seen.find(x => x.url === '/alpha/fingerprint/record').raw);
+    const body = JSON.parse(s.mock.seen.find(x => x.url === '/v1/fingerprint/record').raw);
     const macs = body.components.macHashes;
     assert.ok(Array.isArray(macs));
     assert.ok(macs.length >= 2 && macs.length <= 5, 'macHashes 数量应在 2~5，实际 ' + macs.length);
@@ -84,7 +84,7 @@ test('每种指纹只上报一次（进程内去重）', async () => {
     // 第二次请求不应再触发预请求
     const r2 = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await r2.text();
-    const fpCount = s.mock.seen.filter(x => x.url === '/alpha/fingerprint/record').length;
+    const fpCount = s.mock.seen.filter(x => x.url === '/v1/fingerprint/record').length;
     assert.equal(fpCount, 1, '同一进程内指纹只应上报一次，实际 ' + fpCount);
   } finally { await s.close(); }
 });
@@ -96,7 +96,7 @@ test('不同 API key 各自初始化（互不复用指纹状态）', async () =>
     await r1.text();
     const r2 = await s.proxy.post('/v1/chat/completions', CHAT, { Authorization: 'Bearer user_b' });
     await r2.text();
-    const fpCount = s.mock.seen.filter(x => x.url === '/alpha/fingerprint/record').length;
+    const fpCount = s.mock.seen.filter(x => x.url === '/v1/fingerprint/record').length;
     assert.equal(fpCount, 2, '每个 key 应各自初始化一次，实际 ' + fpCount);
   } finally { await s.close(); }
 });
@@ -130,7 +130,7 @@ test('cpuCount 是逻辑处理器数（os.cpus().length），且与 cpuModel 自
       const r = await s.proxy.post('/v1/chat/completions', CHAT, { Authorization: 'Bearer ' + k });
       await r.text();
     }
-    const fps = s.mock.seen.filter(x => x.url === '/alpha/fingerprint/record')
+    const fps = s.mock.seen.filter(x => x.url === '/v1/fingerprint/record')
       .map(x => JSON.parse(x.raw).components);
     assert.ok(fps.length >= 6, '应覆盖到足够多的指纹样本');
     for (const c of fps) {
