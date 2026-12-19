@@ -29,7 +29,7 @@ test('fork: 预请求（fingerprint/lifecycle）同样带 User-Agent: cli', asyn
   try {
     const r = await s.proxy.post('/v1/chat/completions', CHAT, { ...AUTH, 'x-session-id': UUID });
     await r.text();
-    for (const path of ['/alpha/fingerprint/record', '/alpha/lifecycle-events']) {
+    for (const path of ['/v1/fingerprint/record', '/v1/lifecycle-events']) {
       const req = s.mock.seen.find(x => x.url === path);
       assert.ok(req, path + ' 应被发出');
       assert.equal(req.headers['user-agent'], 'cli', path + ' 的 UA 也必须是 cli');
@@ -221,14 +221,14 @@ test('fork: 同一 API key 在同一盐下得到稳定 thumbmark（重启后不�
   try {
     const r = await p1.post('/v1/chat/completions', CHAT, AUTH);
     await r.text();
-    first = JSON.parse(mock.seen.find(x => x.url === '/alpha/fingerprint/record').raw);
+    first = JSON.parse(mock.seen.find(x => x.url === '/v1/fingerprint/record').raw);
   } finally { await p1.kill(); }
 
   const p2 = await startProxy({ upstreamPort: mock.port, env });
   try {
     const r = await p2.post('/v1/chat/completions', CHAT, AUTH);
     await r.text();
-    const fps = mock.seen.filter(x => x.url === '/alpha/fingerprint/record');
+    const fps = mock.seen.filter(x => x.url === '/v1/fingerprint/record');
     const second = JSON.parse(fps[fps.length - 1].raw);
     assert.equal(second.thumbmark, first.thumbmark,
       'derived 模式下同一 key 重启后必须得到同一设备（否则每次重启都像换了台机器）');
@@ -243,7 +243,7 @@ test('fork: 不同 API key 得到不同 thumbmark', async () => {
       const r = await proxy.post('/v1/chat/completions', CHAT, { Authorization: 'Bearer ' + k });
       await r.text();
     }
-    const tms = mock.seen.filter(x => x.url === '/alpha/fingerprint/record')
+    const tms = mock.seen.filter(x => x.url === '/v1/fingerprint/record')
       .map(x => JSON.parse(x.raw).thumbmark);
     assert.equal(tms.length, 3, '三个 key 应各上报一次');
     assert.equal(new Set(tms).size, 3, '不同 key 必须映射到不同设备指纹（不能退化成哈希桶）');
@@ -257,7 +257,7 @@ test('fork: 不同盐得到不同部署指纹', async () => {
     try {
       const r = await p.post('/v1/chat/completions', CHAT, AUTH);
       await r.text();
-      const fps = mock.seen.filter(x => x.url === '/alpha/fingerprint/record');
+      const fps = mock.seen.filter(x => x.url === '/v1/fingerprint/record');
       return JSON.parse(fps[fps.length - 1].raw).thumbmark;
     } finally { await p.kill(); }
   };
@@ -276,7 +276,7 @@ test('fork: 伪造信号值的形状与真实机器一致（MachineGuid/MAC/主�
     // 真正要锁的是「形状」这一层 —— 出网载荷里没有明文，所以断言落在组件集合上。
     const r = await proxy.post('/v1/chat/completions', CHAT, AUTH);
     await r.text();
-    const fp = JSON.parse(mock.seen.find(x => x.url === '/alpha/fingerprint/record').raw);
+    const fp = JSON.parse(mock.seen.find(x => x.url === '/v1/fingerprint/record').raw);
     const c = fp.components;
     assert.match(fp.thumbmark, /^[0-9a-f]{64}$/, 'thumbmark 必须是 64 位 hex（sha256）');
     assert.match(c.machineIdHash, /^[0-9a-f]{64}$/, 'machineIdHash 必须是 sha256');

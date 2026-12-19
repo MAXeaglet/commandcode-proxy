@@ -20,9 +20,9 @@ async function startModelProxy({ pricingStatus = 200, pricingFailFirst = 0, refr
   const upstream = await startMockUpstream({
     onRequest: async (req, res) => {
       calls.push(req.url);
-      if (req.url === '/provider/v1/models') {
+      if (req.url === '/provider/v1/models?view=client') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: MODELS }));
+        res.end(JSON.stringify({ catalogVersion: 'test-v1', data: MODELS }));
       } else if (req.url === '/alpha/billing/subscriptions') {
         if (state.subscriptionStatus !== 200) {
           res.writeHead(state.subscriptionStatus, { 'Content-Type': 'application/json' });
