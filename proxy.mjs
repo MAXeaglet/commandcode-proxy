@@ -3493,7 +3493,9 @@ function filterModelsByPlan(models, planId, rows) {
   for (const row of rows.filter(isPricingRow)) {
     for (const key of keysFor(row)) availability.set(key, row.availability);
   }
-  return models.filter(model => !keysFor(model).some(key => availability.get(key)?.[planId] === false));
+  return models.filter(model =>
+    !model.hidden &&
+    !keysFor(model).some(key => availability.get(key)?.[planId] === false));
 }
 
 // 套餐过滤所需的两份数据（订阅 planId、pricing 表）只缓存成功结果。
@@ -3647,7 +3649,7 @@ async function fetchModels(apiKey) {
         data.data.some(m => typeof m?.id !== 'string' || !m.id.trim())) {
       throw new Error('Empty or invalid model list');
     }
-    const models = data.data.map(m => ({ id: m.id, name: m.name || m.id }));
+    const models = data.data.map(m => ({ id: m.id, name: m.name || m.id, hidden: m.hidden === true }));
     if (modelCatalog !== cached) return applyPlanFilter(modelCatalog.models, apiKey);
     modelCatalog = { models, version, fetchedAt: Date.now() };
     log('info', 'Fetched models from Provider API', { count: models.length, catalogVersion: version });
