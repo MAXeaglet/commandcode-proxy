@@ -38,6 +38,49 @@ test('上游 402（payment required）映射为 429 而非 402', async () => {
   } finally { await s.close(); }
 });
 
+test('#76 上游 403 upgrade_required 保留 403 并透出 code / minVersion / docs（不误映为 401）', async () => {
+  const upgradeBody = JSON.stringify({
+    success: false,
+    error: {
+      code: 'upgrade_required',
+      status: 403,
+      message: 'This version of Command Code is no longer supported. Upgrade to 1.96.0 or later.',
+      docs: 'https://commandcode.ai/docs/plans/go#command-code-only',
+      minVersion: '1.96.0',
+    },
+  });
+  const s = await setup({ status: 403, errorBody: upgradeBody });
+  try {
+    // OpenAI Chat Completions
+    const rChat = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(rChat.status, 403, 'upgrade_required 不应映射为 401');
+    const jChat = await rChat.json();
+    assert.equal(jChat.error.type, 'upgrade_required');
+    assert.equal(jChat.error.code, 'upgrade_required');
+    assert.equal(jChat.error.minVersion, '1.96.0');
+    assert.equal(jChat.error.docs, 'https://commandcode.ai/docs/plans/go#command-code-only');
+
+    // Anthropic Messages
+    const rAnt = await s.proxy.post('/v1/messages',
+      { model: 'm', max_tokens: 10, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+      { 'x-api-key': 'user_test' });
+    assert.equal(rAnt.status, 403, 'Anthropic 端点同样应保留 403');
+    const jAnt = await rAnt.json();
+    assert.equal(jAnt.error.type, 'upgrade_required');
+    assert.equal(jAnt.error.code, 'upgrade_required');
+    assert.equal(jAnt.error.minVersion, '1.96.0');
+
+    // OpenAI Responses
+    const rResp = await s.proxy.post('/v1/responses',
+      { model: 'm', input: 'hi' }, AUTH);
+    assert.equal(rResp.status, 403, 'Responses 端点同样应保留 403');
+    const jResp = await rResp.json();
+    assert.equal(jResp.error.type, 'upgrade_required');
+    assert.equal(jResp.error.code, 'upgrade_required');
+    assert.equal(jResp.error.minVersion, '1.96.0');
+  } finally { await s.close(); }
+});
+
 test('上游 429 映射为 rate_limit_error 并带 retry_after', async () => {
   const s = await setup({ status: 429, errorBody: JSON.stringify({ error: { message: 'slow down' } }) });
   try {
@@ -105,7 +148,7 @@ test('默认上限放行多模态量级的请求（issue #7 场景，~9MB）', a
 test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释放', async () => {
   // 让上游把请求挂住，以便观察在途名额
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
-    onRequest: async (req, res) => { if (req.url === '/alpha/generate') await new Promise(r => setTimeout(r, 1200)); } });
+    onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));   // 确保第一个已占住名额
@@ -129,7 +172,7 @@ test('CC_MAX_INFLIGHT 限流：超限返回 503 + Retry-After，且名额会释�
 
 test('CC_MAX_INFLIGHT 不限制探活端点', async () => {
   const s = await setup({ env: { CC_MAX_INFLIGHT: '1' },
-    onRequest: async (req, res) => { if (req.url === '/alpha/generate') await new Promise(r => setTimeout(r, 1200)); } });
+    onRequest: async (req, res) => { if (req.url === '/v1/generate') await new Promise(r => setTimeout(r, 1200)); } });
   try {
     const first = s.proxy.post('/v1/chat/completions', CHAT, AUTH);
     await new Promise(r => setTimeout(r, 400));

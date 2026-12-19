@@ -87,12 +87,12 @@ export async function startMockUpstream(opts = {}) {
   });
   await new Promise(r => server.listen(port, '127.0.0.1', r));
   return { port, seen, close: () => closeServer(server),
-    // 最后一次 /alpha/generate 的请求体（wire 层断言的主要入口）
+    // 最后一次 /v1/generate 的请求体（wire 层断言的主要入口）
     lastGenerate: () => {
-      const g = seen.filter(s => s.url === '/alpha/generate').pop();
+      const g = seen.filter(s => s.url === '/v1/generate').pop();
       return g ? { raw: g.raw, body: JSON.parse(g.raw), headers: g.headers } : null;
     },
-    generateCount: () => seen.filter(s => s.url === '/alpha/generate').length };
+    generateCount: () => seen.filter(s => s.url === '/v1/generate').length };
 }
 
 /** 在临时 cwd 中启动代理（复刻真实部署：proxy.mjs 与 config.json 同目录）。 */
@@ -112,6 +112,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd, execArgv = [] } 
     env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
       CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
       CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
+      CC_VERSION_REFRESH_MS: '0',        // 不访问 npm registry（版本刷新测试自行覆盖）
       ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

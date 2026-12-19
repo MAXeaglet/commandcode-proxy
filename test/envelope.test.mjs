@@ -1,4 +1,4 @@
-// 信封与请求头契约：断言 /alpha/generate 的**键序**与 header 集合。
+// 信封与请求头契约：断言 /v1/generate 的**键序**与 header 集合。
 // 依据官方 CLI 源码（command-code@1.54.0 dist/cli.mjs，未混淆）：
 //   buildCommandAuthHeaders(e) → { 'Content-Type', 'User-Agent': "cli", [CLI_VERSION],
 //     [CLI_ENVIRONMENT], [PROJECT_SLUG], [TASTE_LEARNING], [SESSION_ID], Authorization, ... }
@@ -15,7 +15,7 @@ async function generate(proxy, mock, path, body, headers = AUTH) {
   const r = await proxy.post(path, body, headers);
   await r.text();
   const g = mock.lastGenerate();
-  assert.ok(g, '应至少产生一条 /alpha/generate');
+  assert.ok(g, '应至少产生一条 /v1/generate');
   return { status: r.status, raw: g.raw, body: g.body, headers: g.headers };
 }
 
@@ -130,7 +130,7 @@ test('lifecycle metadata 的 mode 用另一个枚举（CC_CLI_SESSION_MODE）', 
     const r = await s.proxy.post('/v1/chat/completions',
       { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }, AUTH);
     await r.text();
-    const lc = s.mock.seen.find(x => x.url === '/alpha/lifecycle-events');
+    const lc = s.mock.seen.find(x => x.url === '/v1/lifecycle-events');
     assert.equal(JSON.parse(lc.raw).metadata.mode, 'non-interactive');
     assert.equal(s.mock.lastGenerate().body.mode, 'compact',
       '信封 mode 与 lifecycle mode 是两个独立配置项');
