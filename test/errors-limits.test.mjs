@@ -75,7 +75,7 @@ test('区域限制 403（流内 error 事件）：先被挡后放行内部重试
     const j = await r.json();
     assert.equal(j.error.type, 'region_restricted');
     assert.equal(j.error.code, 'region_restricted');
-    assert.equal(always.mock.generateCount(), 3, '默认重试 2 次共 3 次尝试');
+    assert.equal(always.mock.generateCount(), 4, '区域限制默认重试 3 次共 4 次尝试');
   } finally { await always.close(); }
 
   let gen = 0;
@@ -98,6 +98,34 @@ test('区域限制 403（流内 error 事件）：先被挡后放行内部重试
     assert.match(text, /hello/);
     assert.equal(flaky.mock.generateCount(), 2);
   } finally { await flaky.close(); }
+});
+
+test('区域限制 403：HTTP 层持续被挡也重试满 3 次（共 4 次尝试）后透出 403', async () => {
+  const s = await setup({
+    status: 403,
+    errorBody: JSON.stringify({ error: { message: REGION_MSG } }),
+  });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(r.status, 403);
+    const j = await r.json();
+    assert.equal(j.error.type, 'region_restricted');
+    assert.equal(j.error.code, 'region_restricted');
+    assert.equal(s.mock.generateCount(), 4, 'HTTP 层区域限制同样重试 3 次');
+  } finally { await s.close(); }
+});
+
+test('区域限制 403 可用 CC_REGION_RETRY_MAX 关小（=0 不重试）', async () => {
+  const s = await setup({
+    status: 403,
+    errorBody: JSON.stringify({ error: { message: REGION_MSG } }),
+    env: { CC_REGION_RETRY_MAX: '0' },
+  });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(r.status, 403);
+    assert.equal(s.mock.generateCount(), 1, '关掉后只打一次上游');
+  } finally { await s.close(); }
 });
 
 test('上游 402（payment required）映射为 429 而非 402', async () => {

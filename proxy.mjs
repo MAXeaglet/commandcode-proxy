@@ -317,9 +317,16 @@ const NONSTREAM_IDLE_TIMEOUT_MS = (() => {
 // 不必看到 502 再自行退避。
 // 只在「未吐字」时重试：一旦写过头或输出过事件，语义就已提交，重试会造成重复文本。
 // 默认 2 = 最多重试 2 次（共 3 次尝试）；CC_UPSTREAM_RETRY_MAX=0 可整体关闭。
+// 例外：Meta 区域限制（403 region_restricted）是按机房出口 IP 抽风的非确定性失败，
+// 且 DSH 把 401/403 一律归 AUTH 直接停、不重试 —— 代理端固定多给 3 次内部重试
+// （共 4 次尝试），不随 CC_UPSTREAM_RETRY_MAX 缩减；要整体关用 CC_REGION_RETRY_MAX=0。
 const UPSTREAM_RETRY_MAX = (() => {
   const n = Number.parseInt(process.env.CC_UPSTREAM_RETRY_MAX ?? '', 10);
   return Number.isFinite(n) && n >= 0 ? n : 2;
+})();
+const REGION_RETRY_MAX = (() => {
+  const n = Number.parseInt(process.env.CC_REGION_RETRY_MAX ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 3;
 })();
 const UPSTREAM_RETRY_BASE_MS = (() => {
   const ms = Number.parseInt(process.env.CC_UPSTREAM_RETRY_BASE_MS ?? '', 10);
@@ -1792,7 +1799,7 @@ async function handleChatCompletions(req, res) {
       path: '/v1/chat/completions',
       model,
       attempt,
-      maxAttempts: UPSTREAM_RETRY_MAX + 1,
+      maxAttempts: Math.max(UPSTREAM_RETRY_MAX, REGION_RETRY_MAX) + 1,
       elapsedMs: Date.now() - startTime,
       ...fields,
     });
@@ -1843,7 +1850,9 @@ async function handleChatCompletions(req, res) {
 
   // 上游闪断重试循环：只在「传输层闪断」且「尚未向下游写出任何字节」时
   // 才再来一遍；正常路径第一轮即 break。循环体沿用原有缩进、未做重排，只为把 diff 控到最小。
-  attemptLoop: for (attempt = 1; attempt <= UPSTREAM_RETRY_MAX + 1; attempt++) {
+  // 循环上界取两者较大值：传输重试用 UPSTREAM_RETRY_MAX，区域限制用 REGION_RETRY_MAX；
+  // 各分支自己的 attempt 判断决定该错误类型实际能重试几次，提前返回的错误不会跑满。
+  attemptLoop: for (attempt = 1; attempt <= Math.max(UPSTREAM_RETRY_MAX, REGION_RETRY_MAX) + 1; attempt++) {
   // 退避期间客户端断开了：下游已经走了，再打一次上游只是白烧额度
   if (attempt > 1 && aborted) {
     log('info', 'Upstream retry abandoned (client disconnected during backoff)', {
@@ -1874,7 +1883,8 @@ async function handleChatCompletions(req, res) {
       // Meta 区域限制（403 region_restricted）：机房出口 IP 偶发命中、换连接常恢复，
       // 且此刻下游零字节 —— 与传输闪断同等对待：内部多试几次再把错误交给下游。
       // 必须是 retryable 的 403 才进这里；普通 403（含 upgrade_required）不重试、不改状态码。
-      if (mapped.retryable && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+      // 次数用 REGION_RETRY_MAX（默认 3 次重试）：这类失败下游多半直接停，代理端要多消化。
+      if (mapped.retryable && !aborted && attempt <= REGION_RETRY_MAX) {
         await rewindAttempt('Upstream region_restricted (403) before first byte - retrying', {
           code: mapped.code, status: mapped.status,
         });
@@ -1953,7 +1963,7 @@ async function handleChatCompletions(req, res) {
             // region_restricted 是「这一跳被区域策略挡了」、非确定性失败：
             // 未吐字时换连接重试（与上方 HTTP 层 403 同路）。已吐字则保持既有行为，
             // 错误事件下发，不重试（重发会让已输出文本重复）。
-            if (!started && !aborted && translator.upstreamError.retryable && attempt <= UPSTREAM_RETRY_MAX) {
+            if (!started && !aborted && translator.upstreamError.retryable && attempt <= REGION_RETRY_MAX) {
               await rewindAttempt('Upstream region_restricted stream error before first byte - retrying', {
                 code: translator.upstreamError.code, status: translator.upstreamError.status,
               });
@@ -2054,7 +2064,7 @@ async function handleChatCompletions(req, res) {
           // 传输层错误不要覆盖已经解析到的语义错误：把「上游容量不足」说成「代理挂了」是误导
           if (translator?.upstreamError && !started) {
             // 流内区域限制后又被掐断：与正常收尾同路，未吐字时内部重试
-            if (translator.upstreamError.retryable && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+            if (translator.upstreamError.retryable && !aborted && attempt <= REGION_RETRY_MAX) {
               await rewindAttempt('Upstream region_restricted then terminated before first byte - retrying', {
                 code: translator.upstreamError.code, status: translator.upstreamError.status, message: e.message,
               });
@@ -2171,7 +2181,7 @@ async function handleChatCompletions(req, res) {
       processLines();
 
       if (upstreamError) {
-        if (upstreamError.retryable && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+        if (upstreamError.retryable && !aborted && attempt <= REGION_RETRY_MAX) {
           await rewindAttempt('Upstream region_restricted (non-stream) before first byte - retrying', {
             code: upstreamError.code, status: upstreamError.status,
           });
@@ -4799,6 +4809,9 @@ server.listen(CFG.port, CFG.host, () => {
     upstreamRetry: UPSTREAM_RETRY_MAX > 0
       ? `${UPSTREAM_RETRY_MAX} retries, base ${UPSTREAM_RETRY_BASE_MS}ms (only before first byte)`
       : 'disabled (CC_UPSTREAM_RETRY_MAX=0)',
+    regionRetry: REGION_RETRY_MAX > 0
+      ? `${REGION_RETRY_MAX} retries for region_restricted 403 (proxy-side, before first byte)`
+      : 'disabled (CC_REGION_RETRY_MAX=0)',
     fingerprint: `derived from API key (salt: ${CFG.fingerprintSalt ? 'set' : 'unset'})`,
   });
   if (CLIENT_DRAIN_TIMEOUT_MS > 0) {
