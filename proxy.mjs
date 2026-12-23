@@ -1040,6 +1040,7 @@ function createSseTranslator(model, completionId, created) {
             message: msg,
             upstreamStatus: this.upstreamError.reportedStatus,
             upstreamRetryable: event.error?.isRetryable,
+            retryable: this.upstreamError.retryable,
             code: this.upstreamError.code,
             mappedTo: this.upstreamError.status,
           });
@@ -1184,7 +1185,10 @@ const CC_STATUS_MAP = {
   400: { status: 400, type: 'invalid_request_error' },
   401: { status: 401, type: 'authentication_error' },
   402: { status: 429, type: 'rate_limit_error' },       // payment required → rate limit
-  403: { status: 401, type: 'authentication_error' },
+  // 403 是「已鉴权但无权/不允许」，不是「未鉴权」：原样保留 403。
+  // 历史上映成 401 会让下游 SDK/网关误判为 key 失效（换 key、停号、告警误报），
+  // 也会掩盖 upgrade_required（issue #76）、Meta 区域限制这类真实根因。
+  403: { status: 403, type: 'permission_error' },
   404: { status: 404, type: 'not_found' },
   422: { status: 400, type: 'invalid_request_error' },
   429: { status: 429, type: 'rate_limit_error' },
@@ -1192,6 +1196,44 @@ const CC_STATUS_MAP = {
   502: { status: 502, type: 'upstream_error' },
   503: { status: 503, type: 'temporarily_unavailable' },
 };
+
+// Meta 模型（muse 系列）的区域可用性限制：新加坡机房 IP 偶发命中。
+// 上游给的是 403 + 一段固定文案，没有机器可读 code；靠文案识别，
+// 打上 code='region_restricted' 透传给下游，并标记为「可重试」：
+// 它是机房出口 IP 路由抽风，不是配额/权限问题，换一条连接重试常常就通。
+// 通用 403（订阅/权限不足）不打这个标记，也不可重试——重试只会重复撞墙。
+const REGION_RESTRICTED_RE = /not available in your region|Geographic Use Policy|ai\.developer\.meta\.com\/legal\/geographic-use-policy/i;
+function isRegionRestrictedMessage(message) {
+  return typeof message === 'string' && REGION_RESTRICTED_RE.test(message);
+}
+
+// 构造 403 系列的映射结果：upgrade_required / region_restricted各有专属 code，
+// 其余普通 403 保留 403 + permission_error（不再映成 401）。
+function forbiddenCcError({ message, code, minVersion, docs, reportedStatus }) {
+  let type = 'permission_error';
+  let finalCode = code || null;
+  let retryable = false;
+  if (code === 'upgrade_required') {
+    type = 'upgrade_required';
+  } else if (isRegionRestrictedMessage(message)) {
+    type = 'region_restricted';
+    finalCode = 'region_restricted';
+    retryable = true;
+  }
+  const extra = {};
+  if (finalCode) extra.code = finalCode;
+  if (type === 'upgrade_required' && minVersion) extra.minVersion = minVersion;
+  if (type === 'upgrade_required' && docs) extra.docs = docs;
+  return {
+    status: 403,
+    code: finalCode,
+    minVersion,
+    docs,
+    reportedStatus,
+    retryable,
+    body: { error: { message, type, ...extra } },
+  };
+}
 
 function mapCcError(ccStatus, ccBody) {
   let mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
@@ -1214,17 +1256,10 @@ function mapCcError(ccStatus, ccBody) {
     }
   }
 
-  // 上游 403 upgrade_required 表示 CLI 版本过低，而非 API key 鉴权失败（issue #76）：
-  // 保留 403 并透出 code / minVersion / docs，避免被误映成 401 authentication_error。
-  if (ccStatus === 403 && code === 'upgrade_required') {
-    const extra = { code, ...(minVersion ? { minVersion } : {}), ...(docs ? { docs } : {}) };
-    return {
-      status: 403,
-      code,
-      minVersion,
-      docs,
-      body: { error: { message, type: 'upgrade_required', ...extra } },
-    };
+  // 上游 403 （鉴权通过但被拒）：upgrade_required 表示 CLI 版本过低（issue #76）；
+  // Meta 区域限制表示机房出口 IP 命中地理策略。两者都不应被误映成 401。
+  if (ccStatus === 403) {
+    return forbiddenCcError({ message, code, minVersion, docs, reportedStatus: ccStatus });
   }
 
   // CC 429 响应可能带 retry-after
@@ -1260,16 +1295,8 @@ function mapCcEventError(event) {
   const ccStatus = reportedStatus ?? 502;
   const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
 
-  if (ccStatus === 403 && code === 'upgrade_required') {
-    const extra = { code, ...(minVersion ? { minVersion } : {}), ...(docs ? { docs } : {}) };
-    return {
-      status: 403,
-      code,
-      minVersion,
-      docs,
-      reportedStatus,
-      body: { error: { message, type: 'upgrade_required', ...extra } },
-    };
+  if (ccStatus === 403) {
+    return forbiddenCcError({ message, code, minVersion, docs, reportedStatus });
   }
 
   // 与 mapCcError 保持一致：终态为 429 时带上 retry_after，
@@ -1844,6 +1871,15 @@ async function handleChatCompletions(req, res) {
         ...(mapped.docs ? { docs: mapped.docs } : {}),
         body: summarizeUpstreamError(errorText),
       });
+      // Meta 区域限制（403 region_restricted）：机房出口 IP 偶发命中、换连接常恢复，
+      // 且此刻下游零字节 —— 与传输闪断同等对待：内部多试几次再把错误交给下游。
+      // 必须是 retryable 的 403 才进这里；普通 403（含 upgrade_required）不重试、不改状态码。
+      if (mapped.retryable && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+        await rewindAttempt('Upstream region_restricted (403) before first byte - retrying', {
+          code: mapped.code, status: mapped.status,
+        });
+        continue attemptLoop;
+      }
       sendJSON(res, mapped.status, mapped.body);
       return;
     }
@@ -1914,6 +1950,15 @@ async function handleChatCompletions(req, res) {
             }
           }
           if (translator.upstreamError) {
+            // region_restricted 是「这一跳被区域策略挡了」、非确定性失败：
+            // 未吐字时换连接重试（与上方 HTTP 层 403 同路）。已吐字则保持既有行为，
+            // 错误事件下发，不重试（重发会让已输出文本重复）。
+            if (!started && !aborted && translator.upstreamError.retryable && attempt <= UPSTREAM_RETRY_MAX) {
+              await rewindAttempt('Upstream region_restricted stream error before first byte - retrying', {
+                code: translator.upstreamError.code, status: translator.upstreamError.status,
+              });
+              continue attemptLoop;
+            }
             if (!started) {
               sendJSON(res, translator.upstreamError.status, translator.upstreamError.body);
               return;
@@ -2008,6 +2053,13 @@ async function handleChatCompletions(req, res) {
         } else {
           // 传输层错误不要覆盖已经解析到的语义错误：把「上游容量不足」说成「代理挂了」是误导
           if (translator?.upstreamError && !started) {
+            // 流内区域限制后又被掐断：与正常收尾同路，未吐字时内部重试
+            if (translator.upstreamError.retryable && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+              await rewindAttempt('Upstream region_restricted then terminated before first byte - retrying', {
+                code: translator.upstreamError.code, status: translator.upstreamError.status, message: e.message,
+              });
+              continue attemptLoop;
+            }
             log('warn', 'Upstream terminated after a parsed semantic error', { message: e.message });
             try { abortController.abort(); } catch {}
             sendJSON(res, translator.upstreamError.status, translator.upstreamError.body);
@@ -2119,6 +2171,12 @@ async function handleChatCompletions(req, res) {
       processLines();
 
       if (upstreamError) {
+        if (upstreamError.retryable && !aborted && attempt <= UPSTREAM_RETRY_MAX) {
+          await rewindAttempt('Upstream region_restricted (non-stream) before first byte - retrying', {
+            code: upstreamError.code, status: upstreamError.status,
+          });
+          continue attemptLoop;
+        }
         sendJSON(res, upstreamError.status, upstreamError.body);
         return;
       }
@@ -2884,7 +2942,7 @@ async function handleMessages(req, res) {
         ...(mapped.docs ? { docs: mapped.docs } : {}),
         body: summarizeUpstreamError(errorText),
       });
-      const extra = mapped.code === 'upgrade_required'
+      const extra = (mapped.code === 'upgrade_required' || mapped.code === 'region_restricted')
         ? { code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), ...(mapped.docs ? { docs: mapped.docs } : {}) }
         : null;
       sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, extra);
@@ -3093,6 +3151,8 @@ async function handleMessages(req, res) {
                 ctx.upstreamError.status,
                 ctx.upstreamError.body.error.type,
                 ctx.upstreamError.body.error.message,
+                ctx.upstreamError.body.retry_after,
+                (ctx.upstreamError.code ? { code: ctx.upstreamError.code } : null),
               );
             }
             // started 时 error 事件已在循环中经 SSE 下发，按规范 error 事件即终结
@@ -3267,7 +3327,7 @@ async function handleMessages(req, res) {
         const r = await readRound(roundResponse);
 
         if (r.upstreamError) {
-          sendAnthropicError(res, r.upstreamError.status, r.upstreamError.body.error.type, r.upstreamError.body.error.message);
+          sendAnthropicError(res, r.upstreamError.status, r.upstreamError.body.error.type, r.upstreamError.body.error.message, r.upstreamError.body.retry_after, (r.upstreamError.code ? { code: r.upstreamError.code } : null));
           return;
         }
 
@@ -4204,6 +4264,8 @@ function createResponsesSseTranslator(model, responseId, created) {
             path: '/v1/responses',
             message: event.error?.message || event.message || 'Unknown error',
             upstreamStatus: this.upstreamError.reportedStatus,
+            upstreamRetryable: event.error?.isRetryable,
+            retryable: this.upstreamError.retryable,
             code: this.upstreamError.code,
             mappedTo: this.upstreamError.status,
           });
@@ -4336,7 +4398,7 @@ async function handleResponses(req, res) {
         ...(mapped.docs ? { docs: mapped.docs } : {}),
         body: summarizeUpstreamError(errorText),
       });
-      const extra = mapped.code === 'upgrade_required'
+      const extra = (mapped.code === 'upgrade_required' || mapped.code === 'region_restricted')
         ? { code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), ...(mapped.docs ? { docs: mapped.docs } : {}) }
         : null;
       sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, extra);
@@ -4413,7 +4475,8 @@ async function handleResponses(req, res) {
             if (!started) {
               sendResponsesError(res, translator.upstreamError.status,
                 translator.upstreamError.body.error.type, translator.upstreamError.body.error.message,
-                translator.upstreamError.body.retry_after);
+                translator.upstreamError.body.retry_after,
+                (translator.upstreamError.code ? { code: translator.upstreamError.code } : null));
               return;
             }
             const failed = translator.fail(translator.upstreamError.body.error.message);
@@ -4563,7 +4626,8 @@ async function handleResponses(req, res) {
 
       if (upstreamError) {
         sendResponsesError(res, upstreamError.status, upstreamError.body.error.type,
-          upstreamError.body.error.message, upstreamError.body.retry_after);
+          upstreamError.body.error.message, upstreamError.body.retry_after,
+          (upstreamError.code ? { code: upstreamError.code } : null));
         return;
       }
 

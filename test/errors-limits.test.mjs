@@ -7,11 +7,11 @@ const AUTH = { Authorization: 'Bearer user_test' };
 const CHAT = { model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] };
 
 // CC_STATUS_MAP 的语义契约（逐条来自 proxy.mjs 的映射表）：
-//   400/401/404 原样透传；422 -> 400；403 -> 401；402 -> 429（payment → rate limit）
+//   400/401/404 原样透传；422 -> 400；403 -> 403 permission_error；402 -> 429（payment → rate limit）
 //   500/502 -> 502；503 -> 503；未列出的状态 -> 502 upstream_error
 const MAPPING = [
   [400, 400], [401, 401], [404, 404],
-  [422, 400], [403, 401], [402, 429],
+  [422, 400], [403, 403], [402, 429],
   [500, 502], [502, 502], [503, 503],
   [418, 502],   // 未在表中 → upstream_error
 ];
@@ -27,6 +27,78 @@ for (const [upstream, expected] of MAPPING) {
     } finally { await s.close(); }
   });
 }
+
+// ── 403 映射：不再误映 401；区域限制内部重试 ──
+const REGION_MSG = "meta/muse-ember-1.1 is not available in your region per Meta's Geographic Use Policy. Read more at https://ai.developer.meta.com/legal/geographic-use-policy. Please try a different model.";
+
+test('普通上游 403 保留 403 permission_error（不再误映 401）', async () => {
+  const s = await setup({ status: 403, errorBody: JSON.stringify({ error: { message: 'subscription required' } }) });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(r.status, 403);
+    const j = await r.json();
+    assert.equal(j.error.type, 'permission_error');
+  } finally { await s.close(); }
+});
+
+test('区域限制 403（HTTP 层）：未吐字前内部重试，第二次放行即成功', async () => {
+  let gen = 0;
+  const s = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: REGION_MSG } }));
+        return true;
+      }
+      return false; // 第二次走默认成功 NDJSON
+    },
+  });
+  try {
+    const r = await s.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(r.status, 200, '内部重试后应成功，下游无感');
+    const text = await r.text();
+    assert.match(text, /hello/);
+    assert.equal(s.mock.generateCount(), 2);
+  } finally { await s.close(); }
+});
+
+test('区域限制 403（流内 error 事件）：先被挡后放行内部重试；持续被挡透出 403 region_restricted', async () => {
+  const always = await setup({
+    status: 200,
+    ndjson: [JSON.stringify({ type: 'error', error: { message: '<403>' + REGION_MSG, statusCode: 403, isRetryable: false } })],
+  });
+  try {
+    const r = await always.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(r.status, 403, '重试耗尽后透出真实 403 而非 401');
+    const j = await r.json();
+    assert.equal(j.error.type, 'region_restricted');
+    assert.equal(j.error.code, 'region_restricted');
+    assert.equal(always.mock.generateCount(), 3, '默认重试 2 次共 3 次尝试');
+  } finally { await always.close(); }
+
+  let gen = 0;
+  const flaky = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(JSON.stringify({ type: 'error', error: { message: '<403>' + REGION_MSG, statusCode: 403, isRetryable: false } }) + '\n');
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const r = await flaky.proxy.post('/v1/chat/completions', CHAT, AUTH);
+    assert.equal(r.status, 200);
+    const text = await r.text();
+    assert.match(text, /hello/);
+    assert.equal(flaky.mock.generateCount(), 2);
+  } finally { await flaky.close(); }
+});
 
 test('上游 402（payment required）映射为 429 而非 402', async () => {
   const s = await setup({ status: 402, errorBody: JSON.stringify({ error: { message: 'insufficient credits' } }) });

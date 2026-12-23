@@ -417,7 +417,7 @@ curl http://127.0.0.1:3050/v1/responses \
 | 上游 | 下游 |
 |------|------|
 | `400` → `400 invalid_request_error` | `401` → `401 authentication_error` |
-| `402` → `429 rate_limit_error`（付费失败按限流处理）| `403` → `401 authentication_error` |
+| `402` → `429 rate_limit_error`（付费失败按限流处理）| `403` → `403 permission_error` |
 | `404` → `404 not_found` | `422` → `400 invalid_request_error` |
 | `429` → `429 rate_limit_error`（带 `retry_after: 30`）| `500` / `502` → `502 upstream_error` |
 | `503` → `503 temporarily_unavailable` | 其它 → `502 upstream_error` |
