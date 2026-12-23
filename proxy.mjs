@@ -4724,7 +4724,7 @@ async function handleResponses(req, res) {
       let regionRetriesDone = 0;
       let roundResp = ccResponse;
       for (;;) {
-        fullText = ''; thinkingText = ''; usage = null; capturedCacheWriteTokens = undefined;
+        fullText = ''; thinkingText = ''; usage = null;
         finishReason = 'stop'; sawFinish = false; upstreamError = null; toolCalls.length = 0; buf = '';
         await readResponsesRound(roundResp);
         if (!upstreamError) break;
