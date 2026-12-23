@@ -210,6 +210,149 @@ test('Anthropic 端点：上游错误以 Anthropic 错误体返回', async () =>
   } finally { await s.close(); }
 });
 
+
+// ── 区域限制 403：Anthropic / Responses 端点同样在代理端重试 3 次 ──
+const ANT_AUTH = { 'x-api-key': 'user_test_abc' };
+const ANT_MSG = { model: 'm', max_tokens: 10, stream: true, messages: [{ role: 'user', content: 'hi' }] };
+const ANT_MSG_NS = { model: 'm', max_tokens: 10, stream: false, messages: [{ role: 'user', content: 'hi' }] };
+const RESP = { model: 'm', input: 'hi' };
+const RESP_NS = { model: 'm', input: 'hi', stream: false };
+const regionNdjson = () => JSON.stringify({ type: 'error', error: { message: '<403>' + REGION_MSG, statusCode: 403, isRetryable: false } });
+
+test('Anthropic 流式：HTTP 层区域限制代理端重试，第二次放行即成功', async () => {
+  let gen = 0;
+  const s = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: REGION_MSG } }));
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const r = await s.proxy.post('/v1/messages', ANT_MSG, ANT_AUTH);
+    assert.equal(r.status, 200, '代理端重试后应成功');
+    const text = await r.text();
+    assert.match(text, /hello/);
+    assert.equal(s.mock.generateCount(), 2);
+  } finally { await s.close(); }
+});
+
+test('Anthropic 流式：流内区域限制（未吐字）代理端重试，第二次放行即成功', async () => {
+  let gen = 0;
+  const s = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(regionNdjson() + '\n');
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const r = await s.proxy.post('/v1/messages', ANT_MSG, ANT_AUTH);
+    assert.equal(r.status, 200);
+    const text = await r.text();
+    assert.match(text, /hello/);
+    assert.equal(s.mock.generateCount(), 2);
+  } finally { await s.close(); }
+});
+
+test('Anthropic 非流式：流内区域限制代理端重试，第二次放行即成功；持续被挡透出 403', async () => {
+  let gen = 0;
+  const flaky = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(regionNdjson() + '\n');
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const r = await flaky.proxy.post('/v1/messages', ANT_MSG_NS, ANT_AUTH);
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.type, 'message');
+    assert.equal(flaky.mock.generateCount(), 2);
+  } finally { await flaky.close(); }
+
+  const always = await setup({ status: 200, ndjson: [regionNdjson()] });
+  try {
+    const r = await always.proxy.post('/v1/messages', ANT_MSG_NS, ANT_AUTH);
+    assert.equal(r.status, 403, '重试耗尽透出真实 403');
+    const j = await r.json();
+    assert.equal(j.error.code, 'region_restricted');
+    assert.equal(always.mock.generateCount(), 4, '默认重试 3 次共 4 次尝试');
+  } finally { await always.close(); }
+});
+
+test('Responses 非流式：流内区域限制代理端重试，第二次放行即成功；持续被挡透出 403', async () => {
+  let gen = 0;
+  const flaky = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(regionNdjson() + '\n');
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    const r = await flaky.proxy.post('/v1/responses', RESP_NS, AUTH);
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.object, 'response');
+    assert.equal(flaky.mock.generateCount(), 2);
+  } finally { await flaky.close(); }
+
+  const always = await setup({ status: 200, ndjson: [regionNdjson()] });
+  try {
+    const r = await always.proxy.post('/v1/responses', RESP_NS, AUTH);
+    assert.equal(r.status, 403);
+    const j = await r.json();
+    assert.equal(j.error.code, 'region_restricted');
+    assert.equal(always.mock.generateCount(), 4);
+  } finally { await always.close(); }
+});
+
+test('Responses：HTTP 层区域限制代理端重试，第二次放行即成功（流式与非流式共用初始响应）', async () => {
+  let gen = 0;
+  const s = await setup({
+    onRequest: (req, res) => {
+      if (req.url !== '/v1/generate') return false;
+      gen++;
+      if (gen === 1) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: REGION_MSG } }));
+        return true;
+      }
+      return false;
+    },
+  });
+  try {
+    for (const [body, path] of [[RESP, '/v1/responses'], [RESP_NS, '/v1/responses']]) {
+      const r = await s.proxy.post(path, body, AUTH);
+      assert.equal(r.status, 200);
+      await r.text();
+    }
+    assert.equal(s.mock.generateCount(), 3, '两次请求各多打一次上游（首打被挡、重试放行）');
+  } finally { await s.close(); }
+});
+
 test('非法 JSON 请求体返回 400', async () => {
   const s = await setup();
   try {
