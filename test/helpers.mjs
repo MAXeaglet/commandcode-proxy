@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { mkdtempSync, copyFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, copyFileSync, cpSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -104,6 +104,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd, execArgv = [] } 
   const ownWorkdir = cwd === undefined;
   const workdir = cwd ?? mkdtempSync(join(tmpdir(), 'ccp-test-'));
   copyFileSync(join(REPO, 'proxy.mjs'), join(workdir, 'proxy.mjs'));
+  cpSync(join(REPO, 'src'), join(workdir, 'src'), { recursive: true });
   if (!existsSync(join(workdir, 'config.json'))) {
     copyFileSync(join(REPO, 'config.json'), join(workdir, 'config.json'));
   }

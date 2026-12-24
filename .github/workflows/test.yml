@@ -39,7 +39,7 @@ jobs:
         run: node --version
 
       - name: Syntax check
-        run: node --check proxy.mjs
+        run: node --check proxy.mjs && find src -name '*.mjs' -exec node --check {} +
 
       - name: Run tests
         run: npm test
