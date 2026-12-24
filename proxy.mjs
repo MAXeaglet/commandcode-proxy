@@ -3095,25 +3095,37 @@ async function handleMessages(req, res) {
           }
           // 区域限制（流内 error 事件、且响应头未发）：重新打同一轮，最多 REGION_RETRY_MAX 次。
           // 只在未吐字（!started）且无已累计搜索状态时重打，避免重复下发已发的工具结果块。
+          // 重试不推进 round：round 用于区分首轮与搜索轮（suppressMessageStart / round === 0 判定），
+          // 若 continue 让 round 自增，重试成功后首包会丢 message_start，且后续重试永远进不来。
           if (!started && !aborted && round === 0 && !ctx.pendingSearches?.length
               && ctx.upstreamError?.retryable && regionRetriesDone < REGION_RETRY_MAX) {
-            regionRetriesDone++;
-            upstreamRetryStats.rewinds++;
-            log('warn', 'Upstream region_restricted (stream, Anthropic) - retrying proxy-side', {
-              path: '/v1/messages', code: ctx.upstreamError.code, status: ctx.upstreamError.status,
-              attempt: regionRetriesDone, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
-            });
-            await sleep(UPSTREAM_RETRY_BASE_MS * regionRetriesDone);
-            ctx.upstreamError = null;
+            let retryErr = ctx.upstreamError;
+            let retryResponse = null;
             buf.length = 0;
-            roundResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
-            if (!roundResponse.ok) {
-              const et = await roundResponse.text().catch(() => '');
-              const mp = mapCcError(roundResponse.status, et);
-              log('error', 'CC API error (Anthropic)', { status: roundResponse.status, code: mp.code, body: summarizeUpstreamError(et) });
-              ctx.upstreamError = mp;
+            ctx.upstreamError = null;
+            // 重打同一轮；重打后若 HTTP 层仍是可重试的区域限制，继续消耗剩余预算，拿到 200 再读流。
+            while (regionRetriesDone < REGION_RETRY_MAX && !aborted) {
+              regionRetriesDone++;
+              upstreamRetryStats.rewinds++;
+              log('warn', 'Upstream region_restricted (stream, Anthropic) - retrying proxy-side', {
+                path: '/v1/messages', code: retryErr?.code, status: retryErr?.status,
+                attempt: regionRetriesDone, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
+              });
+              await sleep(UPSTREAM_RETRY_BASE_MS * regionRetriesDone);
+              const nextResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
+              if (nextResponse.ok) { retryResponse = nextResponse; break; }
+              const et = await nextResponse.text().catch(() => '');
+              const mp = mapCcError(nextResponse.status, et);
+              log('error', 'CC API error (Anthropic)', { status: nextResponse.status, code: mp.code, body: summarizeUpstreamError(et) });
+              retryErr = mp;
+              if (!mp.retryable) break;
+            }
+            if (!retryResponse) {
+              ctx.upstreamError = retryErr;
               break;
             }
+            roundResponse = retryResponse;
+            round--; // 抵消 for 循环的 round++，保持在首轮重试
             continue;
           }
           if (aborted || !ctx.pendingSearches || !ctx.pendingSearches.length) break;
@@ -3380,27 +3392,37 @@ async function handleMessages(req, res) {
 
         if (r.upstreamError) {
           // 区域限制（流内 error 事件）：重新打同一轮请求，最多 REGION_RETRY_MAX 次，耗尽才透出 403。
+          // 重打可能直接撞 HTTP 层 403：在同一个预算内继续重试，只有拿到 200 才回读流循环；
+          // 绝不能把已读空的 !ok 响应塞给 readRound。
           if (r.upstreamError.retryable && !aborted && regionRetriesDoneNonStream < REGION_RETRY_MAX
               && !content.length && !agg.input && !searchCount) {
-            regionRetriesDoneNonStream++;
-            upstreamRetryStats.rewinds++;
-            log('warn', 'Upstream region_restricted (Anthropic non-stream) - retrying proxy-side', {
-              path: '/v1/messages', code: r.upstreamError.code, status: r.upstreamError.status,
-              attempt: regionRetriesDoneNonStream, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
-            });
-            await sleep(UPSTREAM_RETRY_BASE_MS * regionRetriesDoneNonStream);
-            roundResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
-            if (!roundResponse.ok) {
-              const et = await roundResponse.text().catch(() => '');
-              const mp = mapCcError(roundResponse.status, et);
-              log('error', 'CC API error (Anthropic)', { status: roundResponse.status, code: mp.code, body: summarizeUpstreamError(et) });
-              // HTTP 层又被挡（且可重试）：本轮未拿到 200，继续在下一次循环重试；
-              // 不可重试的直接透出。
-              if (mp.retryable) continue;
-              sendAnthropicError(res, mp.status, mp.body.error.type, mp.body.error.message, mp.body.retry_after, (mp.code ? { code: mp.code } : null));
-              return;
+            let retryErr = r.upstreamError;
+            let retryResponse = null;
+            let lastMapped = null;
+            while (regionRetriesDoneNonStream < REGION_RETRY_MAX && !aborted) {
+              regionRetriesDoneNonStream++;
+              upstreamRetryStats.rewinds++;
+              log('warn', 'Upstream region_restricted (Anthropic non-stream) - retrying proxy-side', {
+                path: '/v1/messages', code: retryErr?.code, status: retryErr?.status,
+                attempt: regionRetriesDoneNonStream, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
+              });
+              await sleep(UPSTREAM_RETRY_BASE_MS * regionRetriesDoneNonStream);
+              const nextResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
+              if (nextResponse.ok) { retryResponse = nextResponse; break; }
+              const et = await nextResponse.text().catch(() => '');
+              const mp = mapCcError(nextResponse.status, et);
+              log('error', 'CC API error (Anthropic)', { status: nextResponse.status, code: mp.code, body: summarizeUpstreamError(et) });
+              lastMapped = mp;
+              retryErr = mp;
+              if (!mp.retryable) break;
             }
-            continue;
+            if (retryResponse) {
+              roundResponse = retryResponse;
+              continue;
+            }
+            const mp = lastMapped || retryErr;
+            sendAnthropicError(res, mp.status, mp.body.error.type, mp.body.error.message, mp.body.retry_after, (mp.code ? { code: mp.code } : null));
+            return;
           }
           sendAnthropicError(res, r.upstreamError.status, r.upstreamError.body.error.type, r.upstreamError.body.error.message, r.upstreamError.body.retry_after, (r.upstreamError.code ? { code: r.upstreamError.code } : null));
           return;
@@ -4730,23 +4752,35 @@ async function handleResponses(req, res) {
         if (!upstreamError) break;
         const zeroOutput = !fullText && !thinkingText && !toolCalls.length;
         if (upstreamError.retryable && !aborted && zeroOutput && regionRetriesDone < REGION_RETRY_MAX) {
-          regionRetriesDone++;
-          upstreamRetryStats.rewinds++;
-          log('warn', 'Upstream region_restricted (Responses non-stream) - retrying proxy-side', {
-            path: '/v1/responses', code: upstreamError.code, status: upstreamError.status,
-            attempt: regionRetriesDone, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
-          });
-          await sleep(UPSTREAM_RETRY_BASE_MS * regionRetriesDone);
-          roundResp = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
-          if (!roundResp.ok) {
-            const et = await roundResp.text().catch(() => '');
-            const mp = mapCcError(roundResp.status, et);
-            log('error', 'CC API error', { status: roundResp.status, path: '/v1/responses', code: mp.code, body: summarizeUpstreamError(et) });
-            if (mp.retryable && regionRetriesDone < REGION_RETRY_MAX) continue;
-            sendResponsesError(res, mp.status, mp.body.error.type, mp.body.error.message, mp.body.retry_after, (mp.code ? { code: mp.code } : null));
-            return;
+          let retryErr = upstreamError;
+          let retryResp = null;
+          let lastMapped = null;
+          // 重打同一轮；重打后若 HTTP 层仍是可重试的区域限制，继续消耗剩余预算，拿到 200 再读流。
+          // 绝不能把已读空的 !ok 响应塞给 readResponsesRound。
+          while (regionRetriesDone < REGION_RETRY_MAX && !aborted) {
+            regionRetriesDone++;
+            upstreamRetryStats.rewinds++;
+            log('warn', 'Upstream region_restricted (Responses non-stream) - retrying proxy-side', {
+              path: '/v1/responses', code: retryErr?.code, status: retryErr?.status,
+              attempt: regionRetriesDone, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
+            });
+            await sleep(UPSTREAM_RETRY_BASE_MS * regionRetriesDone);
+            const nextResp = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
+            if (nextResp.ok) { retryResp = nextResp; break; }
+            const et = await nextResp.text().catch(() => '');
+            const mp = mapCcError(nextResp.status, et);
+            log('error', 'CC API error', { status: nextResp.status, path: '/v1/responses', code: mp.code, body: summarizeUpstreamError(et) });
+            lastMapped = mp;
+            retryErr = mp;
+            if (!mp.retryable) break;
           }
-          continue;
+          if (retryResp) {
+            roundResp = retryResp;
+            continue;
+          }
+          const mp = lastMapped || retryErr;
+          sendResponsesError(res, mp.status, mp.body.error.type, mp.body.error.message, mp.body.retry_after, (mp.code ? { code: mp.code } : null));
+          return;
         }
         sendResponsesError(res, upstreamError.status, upstreamError.body.error.type,
           upstreamError.body.error.message, upstreamError.body.retry_after,
