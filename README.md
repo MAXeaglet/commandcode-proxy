@@ -434,7 +434,7 @@ Upstream CC status mapping (`CC_STATUS_MAP`; anything unlisted becomes `502 upst
 | Upstream | Downstream |
 |----------|------------|
 | `400` → `400 invalid_request_error` | `401` → `401 authentication_error` |
-| `402` → `429 rate_limit_error` (payment failures are treated as rate limits) | `403` → `401 authentication_error` |
+| `402` → `429 rate_limit_error` (payment failures are treated as rate limits) | `403` → `403 permission_error` |
 | `404` → `404 not_found` | `422` → `400 invalid_request_error` |
 | `429` → `429 rate_limit_error` (with `retry_after: 30`) | `500` / `502` → `502 upstream_error` |
 | `503` → `503 temporarily_unavailable` | anything else → `502 upstream_error` |
