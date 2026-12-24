@@ -5,8 +5,9 @@
  * 直接运行：node proxy.mjs
  * 作为模块导入：re-export src/ 下的全部核心接口，导入时不触发监听或定时器。
  */
+import { realpathSync } from 'fs';
 import { resolve } from 'path';
-import { pathToFileURL } from 'url';
+import { fileURLToPath } from 'url';
 import { startServer } from './src/server.mjs';
 
 export * from './src/config.mjs';
@@ -24,7 +25,16 @@ export * from './src/adapters/openai-responses-codec.mjs';
 export * from './src/adapters/openai-responses.mjs';
 export * from './src/server.mjs';
 
-const isMain = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const isMain = Boolean(process.argv[1])
+  && safeRealpath(resolve(process.argv[1])) === safeRealpath(fileURLToPath(import.meta.url));
 if (isMain) {
   startServer();
 }

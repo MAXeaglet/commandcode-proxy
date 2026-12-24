@@ -2,7 +2,7 @@
 
 > [中文文档](README_zh.md)
 
-A reverse proxy that converts Command Code API to OpenAI / Anthropic compatible endpoints. Single file, zero external dependencies.
+A reverse proxy that converts Command Code API to OpenAI / Anthropic compatible endpoints. Pure Node.js ESM, zero external dependencies.
 
 Built by analyzing official CLI network traffic to accurately replicate the Command Code API request protocol, including device-fingerprint and lifecycle pre-requests.
 
@@ -33,7 +33,23 @@ commandcode/
 ├── config.json           # Port / log path etc.
 ├── LICENSE               # MIT License
 ├── package.json          # npm start / npm run dev
-├── proxy.mjs             # Single-file proxy core (~1900 lines)
+├── proxy.mjs             # Thin entry point & full re-export facade
+├── src/                  # Modular ESM implementation (zero external deps, acyclic)
+│   ├── config.mjs        # Config loader, env constants, logger, shared runtime state
+│   ├── errors.mjs        # Status/error mapping, finish reasons, usage normalization
+│   ├── http.mjs          # Body reader, backpressure, idle watchdog, JSON & auth helpers
+│   ├── transport.mjs     # HTTP CONNECT proxy tunnel & upstreamFetch
+│   ├── session.mjs       # Deterministic device fingerprint, CLI version refresh, session & init
+│   ├── models.mjs        # Built-in list, dynamic catalog (ETag/304) & plan filtering
+│   ├── web-search.mjs    # /v1/web-search execution, ad/domain filters & replay decode
+│   ├── wire.mjs          # CC envelope builder, forwardToCC & OpenAI SSE translator
+│   ├── server.mjs        # HTTP server, routing, /health, /v1/models & startup banner
+│   └── adapters/
+│       ├── openai-chat.mjs            # /v1/chat/completions handler
+│       ├── anthropic-codec.mjs        # Anthropic request/SSE codecs & error helper
+│       ├── anthropic.mjs              # /v1/messages handler (incl. web_search loop)
+│       ├── openai-responses-codec.mjs # Responses request/image/SSE codecs
+│       └── openai-responses.mjs       # /v1/responses handler
 ├── Dockerfile            # Container build (node:22-alpine)
 ├── docker-compose.yml    # Container orchestration
 ├── .dockerignore         # Build context exclusions

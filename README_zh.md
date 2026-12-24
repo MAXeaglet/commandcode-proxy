@@ -2,7 +2,7 @@
 
 > [English Docs](README.md)
 
-将 Command Code API 转换为 OpenAI / Anthropic 兼容接口的反代代理。单文件，零外部依赖。
+将 Command Code API 转换为 OpenAI / Anthropic 兼容接口的反代代理。纯 Node.js ESM 模块化结构，零外部依赖。
 
 逐条对齐官方 npm 包源码（`command-code@1.96.2`；`dist/cli.mjs` 只是压缩、**没有混淆**）。CLI 版本号在启动时从 npm registry 拉取，并每 24 小时自动刷新（兜底 `1.96.2`；可用 `CC_VERSION` 固定、`CC_VERSION_REFRESH_MS` 调间隔、`CC_VERSION_URL` 换源，见[环境变量](#环境变量)）。
 
@@ -33,7 +33,23 @@ commandcode/
 ├── config.json           # 端口 / 日志路径等
 ├── LICENSE               # MIT License
 ├── package.json          # npm start / npm run dev
-├── proxy.mjs             # 单文件核心代理（~1900 行）
+├── proxy.mjs             # 薄入口与全量 re-export 门面
+├── src/                  # 模块化 ESM 实现（零外部依赖、零循环依赖）
+│   ├── config.mjs        # 配置加载、环境变量常量、日志与共享运行时状态
+│   ├── errors.mjs        # 状态/错误映射、finishReason 与 usage 归一化
+│   ├── http.mjs          # 请求体读取、背压控制、空闲看门狗、JSON 与鉴权提取
+│   ├── transport.mjs     # HTTP CONNECT 代理隧道与 upstreamFetch
+│   ├── session.mjs       # 确定性设备指纹、CLI 版本刷新、会话派生与初始化预请求
+│   ├── models.mjs        # 内置列表、动态目录（ETag/304）与套餐过滤
+│   ├── web-search.mjs    # /v1/web-search 执行、广告/域名过滤与历史回放解码
+│   ├── wire.mjs          # CC 信封构建、forwardToCC 与 OpenAI SSE 翻译器
+│   ├── server.mjs        # HTTP 服务装配、路由、/health、/v1/models 与启动横幅
+│   └── adapters/
+│       ├── openai-chat.mjs            # /v1/chat/completions 路由处理器
+│       ├── anthropic-codec.mjs        # Anthropic 请求/SSE 转换与错误响应
+│       ├── anthropic.mjs              # /v1/messages 路由处理器（含 web_search 循环）
+│       ├── openai-responses-codec.mjs # Responses 请求/图片裁剪/SSE 转换
+│       └── openai-responses.mjs       # /v1/responses 路由处理器
 ├── Dockerfile            # 容器构建文件（node:22-alpine）
 ├── docker-compose.yml    # 容器编排
 ├── .dockerignore         # 构建上下文排除规则
