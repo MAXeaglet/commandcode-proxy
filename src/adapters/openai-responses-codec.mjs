@@ -144,8 +144,91 @@ export function newResponsesId(prefix) {
   return prefix + randomUUID().replace(/-/g, '').slice(0, 24);
 }
 
+const NAMESPACE_TOOL_SEPARATOR = '__';
+function flattenNamespacedToolName(namespace, name) {
+  return namespace ? namespace + NAMESPACE_TOOL_SEPARATOR + name : name;
+}
+function splitNamespacedToolName(name, toolNamespaceMap) {
+  if (!name || !(toolNamespaceMap instanceof Map)) return null;
+  return toolNamespaceMap.get(name) || null;
+}
+// 对无效的 Responses 输入返回明确的客户端错误。
+export class ResponsesInputError extends Error {}
+function requireCallId(item) {
+  if (typeof item.call_id !== 'string' || !item.call_id.trim()) {
+    throw new ResponsesInputError('Tool call and output require a non-empty call_id');
+  }
+  return item.call_id;
+}
+
 export function convertResponsesToChat(respReq) {
   const messages = [];
+
+  // namespace 映射要在处理 input 历史之前建好：历史里的 function_call 带 namespace
+  // 字段，回填 Chat 线格时要用同一张表恢复出上游声明过的线上名。
+  const toolNamespaceMap = new Map();
+  const wireIdentities = new Map();
+  const registerName = (namespace, name) => {
+    const wire = flattenNamespacedToolName(namespace, name);
+    const identity = JSON.stringify([namespace || '', name]);
+    if (wireIdentities.has(wire) && wireIdentities.get(wire) !== identity) {
+      throw new ResponsesInputError('Tool name collision after namespace flattening');
+    }
+    wireIdentities.set(wire, identity);
+    return wire;
+  };
+  const declaredNames = new Set();
+  const declareName = (wire) => {
+    if (declaredNames.has(wire)) throw new ResponsesInputError('Duplicate tool definition');
+    declaredNames.add(wire);
+  };
+  const customSchema = { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false };
+  const validateCustom = (t) => {
+    if (t.format && t.format.type !== 'text') throw new ResponsesInputError('Custom tool grammar formats are not supported');
+  };
+  let tools;
+  if (Array.isArray(respReq.tools) && respReq.tools.length) {
+    tools = [];
+    for (const t of respReq.tools) {
+      if (!t) continue;
+      if (t.type === 'namespace' && Array.isArray(t.tools)) {
+        // 容器只是分组，里面的 function 才是可调用工具；容器名并入线上名。
+        const namespace = t.name || '';
+        for (const nt of t.tools) {
+          if (!nt || !nt.name) continue;
+          if (nt.type && nt.type !== 'function' && nt.type !== 'custom') throw new ResponsesInputError('Unsupported namespace tool type');
+          if (nt.type === 'custom') validateCustom(nt);
+          const wireName = registerName(namespace, nt.name);
+          declareName(wireName);
+          if (namespace || nt.type === 'custom') toolNamespaceMap.set(wireName, { namespace, name: nt.name, custom: nt.type === 'custom' });
+          tools.push({
+            type: 'function',
+            function: {
+              name: wireName,
+              description: nt.description || '',
+              parameters: nt.type === 'custom' ? customSchema : nt.parameters || { type: 'object', properties: {} },
+            },
+          });
+        }
+      } else if (t.type === 'function' || t.type === 'custom' || t.name) {
+        if (t.type === 'custom') validateCustom(t);
+        const name = t.name || '';
+        const wireName = registerName(t.namespace, name);
+        if (!wireName) continue;
+        declareName(wireName);
+        if (t.namespace || t.type === 'custom') toolNamespaceMap.set(wireName, { namespace: t.namespace, name, custom: t.type === 'custom' });
+        tools.push({
+          type: 'function',
+          function: {
+            name: wireName,
+            description: t.description || '',
+            parameters: t.type === 'custom' ? customSchema : t.parameters || { type: 'object', properties: {} },
+          },
+        });
+      }
+    }
+    if (!tools.length) tools = undefined;
+  }
 
   if (respReq.instructions !== undefined && respReq.instructions !== null) {
     const sys = responsesTextOf(respReq.instructions);
@@ -155,6 +238,19 @@ export function convertResponsesToChat(respReq) {
   // Responses 把 reasoning / message / function_call 拆成并列 item，
   // Chat 要求它们挂在同一条 assistant 消息上，故先累积再冲刷。
   let pending = null;
+
+  // 工具结果按 call_id 配对，未收齐前延后其他消息。
+  const awaitingResults = new Set();
+  const seenCallIds = new Set();
+  let toolRunOpen = false;
+  const deferredAfterToolRun = [];
+  const emit = (msg) => { if (toolRunOpen) deferredAfterToolRun.push(msg); else messages.push(msg); };
+  const flushDeferred = () => {
+    if (awaitingResults.size) throw new ResponsesInputError('Missing tool output for one or more call_id values');
+    if (deferredAfterToolRun.length) messages.push(...deferredAfterToolRun.splice(0));
+    toolRunOpen = false;
+  };
+
   // 并行 tool_call 的图片必须集中放在所有 tool_result 之后：CC/Anthropic 要求
   // tool_result 紧跟 tool_use，若图片 user 消息插在多个 tool_result 之间，会打断
   // 配对 —— 上游报 "Tool result is missing for tool call ..."。
@@ -162,7 +258,7 @@ export function convertResponsesToChat(respReq) {
   let pendingToolImages = [];
   const flushToolImages = () => {
     if (!pendingToolImages.length) return;
-    messages.push({
+    emit({
       role: 'user',
       content: [
         { type: 'text', text: '[images returned by tool calls]' },
@@ -171,13 +267,30 @@ export function convertResponsesToChat(respReq) {
     });
     pendingToolImages = [];
   };
+  // 这一串 tool 结果收齐了：图片与延后的内容此时才允许落线格
+  // （图片必须排在**整串** tool 结果之后，否则又是一次 "Tool result is missing"）。
+  const completeToolRun = () => {
+    flushToolImages();
+    flushDeferred();
+  };
   const ensurePending = () => (pending = pending || { role: 'assistant', content: null, tool_calls: [] });
   const flushPending = () => {
     if (!pending) return;
     if (!pending.tool_calls.length) delete pending.tool_calls;
     if (!pending.reasoning_content) delete pending.reasoning_content;
     if (pending.content === null && !pending.tool_calls) { pending = null; return; }
-    messages.push(pending);
+    if (pending.tool_calls) {
+      // tool_calls 是这一串结果的头，必须直接落线格（绝不能进延后队列）
+      messages.push(pending);
+      for (const call of pending.tool_calls) {
+        if (seenCallIds.has(call.id)) throw new ResponsesInputError('Duplicate tool call_id');
+        seenCallIds.add(call.id);
+        awaitingResults.add(call.id);
+      }
+      toolRunOpen = true;
+    } else {
+      emit(pending);
+    }
     pending = null;
   };
 
@@ -188,8 +301,17 @@ export function convertResponsesToChat(respReq) {
     for (const item of input) {
       if (!item || typeof item !== 'object') continue;
       const _itemType = item.type ?? (item.role ? 'message' : undefined);
-      // 非 function_call_output 的 item 打断了 tool_result 序列，先把累积的图片 flush
-      if (_itemType !== 'function_call_output') flushToolImages();
+      // 非「工具结果」的 item 打断了 tool_result 序列，先把累积的图片 flush
+      // （custom_tool_call_output 也是工具结果，见下面 case 的说明）
+      const isToolResultItem = _itemType === 'function_call_output' || _itemType === 'custom_tool_call_output';
+      if (!isToolResultItem) {
+        // 新一轮 assistant 开始（reasoning / 正文 / function_call）→ 上一串工具结果必然
+        // 已经结束，这里兜底收尾；否则只在不处于结果串里时才收尾（串内的图片由
+        // completeToolRun 负责，提前发就会插进两条 tool 结果中间 → 上游 502）。
+        const startsAssistantTurn = _itemType === 'reasoning' || _itemType === 'function_call'
+          || _itemType === 'custom_tool_call' || (_itemType === 'message' && item.role === 'assistant');
+        if (startsAssistantTurn || !awaitingResults.size) { flushToolImages(); flushDeferred(); }
+      }
       // OpenAI 规范里 input 数组的联合类型第一个成员是 EasyInputMessage，它的
       // required 只有 role 与 content —— type 是可选的（官方文档与 SDK 示例普遍写作
       // { role: 'user', content: 'hi' }）。item.type 为 undefined 但有 role 时按
@@ -210,30 +332,51 @@ export function convertResponsesToChat(respReq) {
             if (text) ensurePending().content = text;
           } else if (item.role === 'system' || item.role === 'developer') {
             flushPending();
-            messages.push({ role: 'system', content: text });
+            // buildCcRequest 会把 system/developer 统一抽进 params.system（位置无关），
+            // 但结果串没走完时也不能直接落 messages，免得把 tool 结果串切开。
+            emit({ role: 'system', content: text });
           } else if (images.length) {
             // 用户槽的图必须原样保留：CC 只收 user 角色上的图，丢掉时上游照样回 200，
             // 客户端侧看不见任何异常（只表现为模型"没看到图"）。
             flushPending();
-            messages.push({
+            emit({
               role: 'user',
               content: [...(text ? [{ type: 'text', text }] : []), ...images],
             });
           } else {
             flushPending();
-            messages.push({ role: 'user', content: text });
+            emit({ role: 'user', content: text });
           }
           break;
         }
         case 'function_call': {
           ensurePending().tool_calls.push({
-            id: item.call_id || item.id || ('call_' + randomUUID().slice(0, 8)),
+            id: requireCallId(item),
             type: 'function',
-            function: { name: item.name || '', arguments: item.arguments || '{}' },
+            function: { name: registerName(item.namespace, item.name), arguments: item.arguments || '{}' },
           });
           break;
         }
-        case 'function_call_output': {
+        case 'custom_tool_call': {
+          // 自由格式工具历史的 input 是原始文本，例如 apply_patch：
+          // input 是模型吐出的自由文本（"*** Begin Patch ..."），不是 JSON 字符串。
+          // 此前这类 item 落进 default 被**静默丢弃** —— 上游每轮都看不到"模型自己打过这个
+          // 补丁、结果如何"，等于把模型自己的动作从它的上下文里抹掉（真机观察：补丁反复
+          // 重打、路径猜错）。回填时统一包成 {"input": ...}：对上游是合法 JSON，
+          // 同时完整保留自由文本全文。
+          const rawInput = typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? '');
+          ensurePending().tool_calls.push({
+            id: requireCallId(item),
+            type: 'function',
+            function: {
+              name: registerName(item.namespace, item.name),
+              arguments: JSON.stringify({ input: rawInput }),
+            },
+          });
+          break;
+        }
+        case 'function_call_output':
+        case 'custom_tool_call_output': {
           flushPending();
           // 工具结果里可能带图（Codex Desktop 截图工具即 output=[{type:'input_image', image_url:'data:image/png;base64,...'}]）。
           // 绝不能 JSON.stringify 成文本送上游：base64 会按文本分词，真机实测单张 2.76MB 截图 ≈ 1.92M token，
@@ -241,7 +384,10 @@ export function convertResponsesToChat(respReq) {
           // 官方 CLI 的排布是：tool-result 只放文本，图片提出来放进紧跟其后的一条 user 消息
           // （见 command-code@1.66.0 dist/cli.mjs 的 convertUserMessage / tool_result 分支）。
           const { text, images } = splitToolOutput(item.output);
-          messages.push({ role: 'tool', tool_call_id: item.call_id || '', content: text });
+          const callId = requireCallId(item);
+          if (!awaitingResults.has(callId)) throw new ResponsesInputError('Unknown or duplicate tool output call_id');
+          awaitingResults.delete(callId);
+          messages.push({ role: 'tool', tool_call_id: callId, content: text });
           if (images.length) {
             log('info', 'Deferred tool-output images (batched after tool results)', {
               call_id: item.call_id, count: images.length, bytes: images.reduce((a, u) => a + u.length, 0),
@@ -252,6 +398,8 @@ export function convertResponsesToChat(respReq) {
               ...images.map(url => ({ type: 'image_url', image_url: { url }, _toolImage: true })),
             );
           }
+          // 结果条数对齐：这一条是不是最后一条？（是 → 图片与延后内容此刻才允许落线格）
+          if (!awaitingResults.size) completeToolRun();
           break;
         }
         default: {
@@ -263,29 +411,25 @@ export function convertResponsesToChat(respReq) {
   }
   flushPending();
   flushToolImages();
+  flushDeferred();
 
-  // 统一裁剪工具截图（此时所有 item 都已转成 chat 形态，按顺序处理最直观）
+  // 统一裁剪图片（此时所有 item 都已转成 chat 形态，按顺序处理最直观）
   trimToolImages(messages);
-
-  let tools;
-  if (Array.isArray(respReq.tools) && respReq.tools.length) {
-    tools = respReq.tools.filter(t => t && (t.type === 'function' || t.name)).map(t => ({
-      type: 'function',
-      function: {
-        name: t.name || '',
-        description: t.description || '',
-        parameters: t.parameters || { type: 'object', properties: {} },
-      },
-    }));
-    if (!tools.length) tools = undefined;
-  }
 
   let toolChoice;
   const tc = respReq.tool_choice;
   if (typeof tc === 'string') toolChoice = tc;
-  else if (tc && typeof tc === 'object' && tc.name) toolChoice = { type: 'function', function: { name: tc.name } };
+  else if (tc && typeof tc === 'object' && (tc.name || tc.function?.name)) {
+    const name = tc.name || tc.function?.name;
+    const namespace = tc.namespace || tc.function?.namespace;
+    toolChoice = {
+      type: 'function',
+      function: { name: registerName(namespace, name) },
+    };
+  }
 
   const out = { model: respReq.model, messages, stream: respReq.stream === true };
+  if (toolNamespaceMap.size) out.toolNamespaceMap = toolNamespaceMap;
   if (tools) out.tools = tools;
   if (toolChoice) out.tool_choice = toolChoice;
   if (respReq.max_output_tokens !== undefined) out.max_tokens = respReq.max_output_tokens;
@@ -319,7 +463,14 @@ export function buildResponsesUsage(usage, fallbackOutputTokens) {
   };
 }
 
-export function buildResponsesOutput(fullText, thinkingText, toolCalls) {
+function customInput(raw) {
+  let value;
+  try { value = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { throw new Error('Invalid custom tool arguments from upstream'); }
+  if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.input !== 'string' || Object.keys(value).some(k => k !== 'input')) throw new Error('Invalid custom tool arguments from upstream');
+  return value.input;
+}
+
+export function buildResponsesOutput(fullText, thinkingText, toolCalls, toolNamespaceMap) {
   const output = [];
   if (thinkingText) {
     output.push({ type: 'reasoning', id: newResponsesId('rs_'), summary: [{ type: 'summary_text', text: thinkingText }] });
@@ -332,17 +483,23 @@ export function buildResponsesOutput(fullText, thinkingText, toolCalls) {
   }
   for (const tc of (toolCalls || [])) {
     const rawArgs = tc.function ? tc.function.arguments : '{}';
-    output.push({
+    const rawName = tc.function ? (tc.function.name || '') : '';
+    const item = {
       type: 'function_call', id: newResponsesId('fc_'), call_id: tc.id,
-      name: tc.function ? (tc.function.name || '') : '',
+      name: rawName,
       arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs || {}),
       status: 'completed',
-    });
+    };
+    // namespace 工具：上游只认打平后的线上名，Codex 只认 {name, namespace} 双字段形态
+    const split = splitNamespacedToolName(rawName, toolNamespaceMap);
+    if (split) { item.name = split.name; if (split.namespace) item.namespace = split.namespace; }
+    if (split?.custom) { item.type = 'custom_tool_call'; item.id = newResponsesId('ctc_'); item.input = customInput(rawArgs); delete item.arguments; }
+    output.push(item);
   }
   return output;
 }
 
-export function buildResponsesObject(responseId, model, created, fullText, thinkingText, toolCalls, usage, opts) {
+export function buildResponsesObject(responseId, model, created, fullText, thinkingText, toolCalls, usage, opts, toolNamespaceMap) {
   const o = opts || {};
   const truncated = o.finishReason === 'length';
   const paused = o.finishReason === 'pause_turn';
@@ -359,7 +516,7 @@ export function buildResponsesObject(responseId, model, created, fullText, think
     instructions: o.instructions === undefined ? null : o.instructions,
     max_output_tokens: o.max_output_tokens === undefined ? null : o.max_output_tokens,
     model,
-    output: buildResponsesOutput(fullText, thinkingText, toolCalls),
+    output: buildResponsesOutput(fullText, thinkingText, toolCalls, toolNamespaceMap),
     output_text: fullText || '',
     parallel_tool_calls: true,
     previous_response_id: null,
@@ -384,7 +541,7 @@ export function sendResponsesError(res, status, type, message, retryAfter, extra
 }
 
 // CC NDJSON → Responses 具名 SSE 事件（每个事件都必需的 sequence_number 递增发送）
-export function createResponsesSseTranslator(model, responseId, created) {
+export function createResponsesSseTranslator(model, responseId, created, toolNamespaceMap) {
   let seq = 0;
   const sse = (type, data) => 'event: ' + type + '\ndata: ' + JSON.stringify(Object.assign({ type, sequence_number: seq++ }, data)) + '\n\n';
   let createdSent = false;
@@ -426,6 +583,9 @@ export function createResponsesSseTranslator(model, responseId, created) {
       item.status = 'completed';
     } else if (current.kind === 'function_call') {
       out.push(sse('response.function_call_arguments.done', { item_id: item.id, output_index: idx, arguments: item.arguments }));
+      item.status = 'completed';
+    } else if (current.kind === 'custom_tool_call') {
+      out.push(sse('response.custom_tool_call_input.done', { item_id: item.id, output_index: idx, input: item.input }));
       item.status = 'completed';
     } else if (current.kind === 'reasoning') {
       out.push(sse('response.reasoning_summary_text.done', { item_id: item.id, output_index: idx, summary_index: 0, text: current.textBuf }));
@@ -519,12 +679,23 @@ export function createResponsesSseTranslator(model, responseId, created) {
           if (!createdSent) out.push.apply(out, startResponse());
           const callId = event.toolCallId || newResponsesId('call_');
           const args = typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {});
-          out.push.apply(out, openItem('function_call', {
+          const item = {
             type: 'function_call', id: newResponsesId('fc_'), call_id: callId,
             name: event.toolName || '', arguments: '', status: 'in_progress',
-          }));
-          current.item.arguments = args;
-          out.push(sse('response.function_call_arguments.delta', { item_id: current.item.id, output_index: current.index, delta: args }));
+          };
+          const split = splitNamespacedToolName(item.name, toolNamespaceMap);
+          if (split) { item.name = split.name; if (split.namespace) item.namespace = split.namespace; }
+          if (split?.custom) {
+            const input = customInput(args);
+            item.type = 'custom_tool_call'; item.id = newResponsesId('ctc_'); item.input = ''; delete item.arguments;
+            out.push.apply(out, openItem('custom_tool_call', item));
+            item.input = input;
+            out.push(sse('response.custom_tool_call_input.delta', { item_id: item.id, output_index: current.index, delta: input }));
+          } else {
+            out.push.apply(out, openItem('function_call', item));
+            current.item.arguments = args;
+            out.push(sse('response.function_call_arguments.delta', { item_id: current.item.id, output_index: current.index, delta: args }));
+          }
           break;
         }
 
