@@ -11,6 +11,7 @@ import { fileURLToPath } from 'url';
 import { startServer } from './src/server.mjs';
 
 export * from './src/config.mjs';
+export * from './src/model-policy.mjs';
 export * from './src/errors.mjs';
 export * from './src/http.mjs';
 export * from './src/transport.mjs';

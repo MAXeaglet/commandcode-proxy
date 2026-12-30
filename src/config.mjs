@@ -23,6 +23,8 @@ export function loadConfig() {
     zdr: false,
     cliMode: 'agent', // 信封 mode。服务端枚举（真机 400 报出来的）：agent|learning|custom-agent|custom-agent-create|title-gen|tool-desc|compact|vision
     cliSessionMode: 'interactive', // lifecycle metadata 的 mode —— 注意这是另一个枚举：interactive | non-interactive
+    primaryModelGuard: false,      // 可选模型守卫：拦截 GPT/OpenAI Codex，并让非 GPT 辅助请求跟随主模型
+    primaryModelConfig: '~/.codex/config.toml', // 主模型来源（仅读取顶层 model）
     fingerprintSalt: '',
     deviceProjectDir: '', // 伪造的项目目录（留空则用内置的 C:\Users\dev\projects\app） // 改这个值 = 让所有账号换一台设备（见设备指纹注释）
     emptySystemPlaceholder: true, // 无 system prompt 时发空格占位，阻止 CC 上游注入 ~7.5K token 默认提示词（issue #17）
@@ -54,6 +56,8 @@ export function loadConfig() {
   if (process.env.CC_CLI_SESSION_MODE) defaults.cliSessionMode = process.env.CC_CLI_SESSION_MODE;
   if (process.env.CC_EMPTY_SYSTEM_PLACEHOLDER) defaults.emptySystemPlaceholder = process.env.CC_EMPTY_SYSTEM_PLACEHOLDER !== 'false';
   if (process.env.CC_UPSTREAM_PROXY) defaults.upstreamProxy = process.env.CC_UPSTREAM_PROXY;
+  if (process.env.CC_PRIMARY_MODEL_GUARD !== undefined) defaults.primaryModelGuard = process.env.CC_PRIMARY_MODEL_GUARD !== 'false';
+  if (process.env.CC_PRIMARY_MODEL_CONFIG !== undefined) defaults.primaryModelConfig = process.env.CC_PRIMARY_MODEL_CONFIG;
   if (process.env.CC_WEB_SEARCH !== undefined) defaults.webSearch = process.env.CC_WEB_SEARCH === '1';
 
   return defaults;

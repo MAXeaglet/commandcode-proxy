@@ -30,6 +30,7 @@ import {
 import { readBody, waitDrain, createIdleWatchdog, sendJSON, getApiKey } from '../http.mjs';
 import { ensureInitialized } from '../session.mjs';
 import { buildCcRequest, createSseTranslator, forwardToCC } from '../wire.mjs';
+import { applyModelPolicy } from '../model-policy.mjs';
 
 export async function handleChatCompletions(req, res) {
   let openaiReq;
@@ -51,7 +52,11 @@ export async function handleChatCompletions(req, res) {
   }
 
   const stream = openaiReq.stream === true;
-  const model = openaiReq.model || 'deepseek/deepseek-v4-flash';
+  const model = applyModelPolicy(openaiReq.model || 'deepseek/deepseek-v4-flash', '/v1/chat/completions', (message) => {
+    sendJSON(res, 400, { error: { message, type: 'invalid_request_error', code: 'model_disabled' } });
+  });
+  if (!model) return;
+  openaiReq.model = model;
   const completionId = `chatcmpl-${randomUUID().slice(0, 12)}`;
   const created = nowUnix();
 
