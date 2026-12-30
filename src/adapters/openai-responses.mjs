@@ -23,6 +23,8 @@ import {
   incompleteUpstreamDetail,
   incompleteUpstreamError,
   normalizeUsage,
+  readCacheWriteTokensEvent,
+  applyCapturedCacheWriteTokens,
   mapCcError,
   mapCcEventError,
 } from '../errors.mjs';
@@ -212,7 +214,7 @@ export async function handleResponses(req, res) {
             }
             const failed = translator.fail(translator.upstreamError.body.error.message);
             if (failed.length) await writeEvents(failed);
-          } else if (translator.outputTokens === 0 && !translator.hasOutput) {
+          } else if (translator.outputTokens === 0 && !translator.hasOutput && translator.stopReason !== 'refusal') {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
             if (!started) {
               sendResponsesError(res, 429, 'rate_limit_error',
@@ -275,6 +277,7 @@ export async function handleResponses(req, res) {
       let fullText = '';
       let thinkingText = '';
       let usage = null;
+      let capturedCacheWriteTokens = null;
       let finishReason = 'stop';
       let sawFinish = false;
       let upstreamError = null;
@@ -330,8 +333,12 @@ export async function handleResponses(req, res) {
             // 'Unknown CC event type'，线上刷屏、把真正的错误淹掉。
             case 'text-start': case 'text-end': case 'start': case 'start-step':
             case 'reasoning-start': case 'reasoning-end':
-            case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-            case 'tool-error':
+            case 'cache-write-tokens':
+              lastCcEvent = event.type;
+              capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? capturedCacheWriteTokens;
+              break;
+            case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+            case 'tool-error': case 'file': case 'source': case 'abort':
               // Silent - no user-visible content
               break;
             default:
@@ -370,7 +377,10 @@ export async function handleResponses(req, res) {
       for (;;) {
         fullText = ''; thinkingText = ''; usage = null;
         finishReason = 'stop'; sawFinish = false; upstreamError = null; toolCalls.length = 0; buf = '';
+        capturedCacheWriteTokens = null;
         await readResponsesRound(roundResp);
+        if (!usage && capturedCacheWriteTokens !== null) usage = {};
+        applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
         if (!upstreamError) break;
         const zeroOutput = !fullText && !thinkingText && !toolCalls.length;
         if (upstreamError.retryable && !aborted && zeroOutput && regionRetriesDone < REGION_RETRY_MAX) {
@@ -422,7 +432,7 @@ export async function handleResponses(req, res) {
         }
       }
 
-      if (!fullText && !thinkingText && !toolCalls.length) {
+      if (!fullText && !thinkingText && !toolCalls.length && finishReason !== 'refusal') {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
         sendResponsesError(res, 429, 'rate_limit_error',
           'Empty response from upstream (zero output tokens)', 10);

@@ -21,6 +21,14 @@ export function normalizeUsage(u) {
     u.inputTokens = 0;
     u.cachedInputTokens = 0;
   }
+  // 缺少可信的正输入总数时，缓存分项无法核实；保守显示为零，不用事件反推总数。
+  if (typeof u.inputTokens !== 'number' || !Number.isFinite(u.inputTokens) || u.inputTokens <= 0) {
+    u.inputTokens = 0;
+    u.cachedInputTokens = 0;
+    if (u.inputTokenDetails) {
+      u.inputTokenDetails = { ...u.inputTokenDetails, cacheReadTokens: 0, cacheWriteTokens: 0, noCacheTokens: 0 };
+    }
+  }
 }
 
 // CC 的 inputTokens 是「总数」（含缓存命中部分），而 Anthropic 的 input_tokens 只计
@@ -57,12 +65,31 @@ export function anthropicInputTokens(usage, noCacheOverride) {
 // 例外：裸 'error' 必须并进 upstream_error。Command Code 在 provider 返回空响应时
 // 发 `finish` + `finishReason:"error"`；它不是可透出的业务值，原样返回会变成非法的
 // OpenAI finish_reason（严格客户端整条流反序列化失败），也会丢掉可重试语义。
+export function readCacheWriteTokensEvent(event) {
+  const n = event?.cacheWriteTokens;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+// 仅在 usage 未给出有效 cacheWriteTokens 时补入事件值（原地补写以保持引用同步）。
+export function applyCapturedCacheWriteTokens(usage, captured) {
+  if (!usage || captured === null || captured === undefined) return usage;
+  const details = usage.inputTokenDetails && typeof usage.inputTokenDetails === 'object'
+    ? usage.inputTokenDetails
+    : {};
+  if (typeof details.cacheWriteTokens === 'number' && details.cacheWriteTokens > 0) return usage;
+  usage.inputTokenDetails = { ...details, cacheWriteTokens: captured };
+  return usage;
+}
+
 export function mapFinishReason(reason) {
   const r = String(reason ?? '').trim().toLowerCase();
   if (!r) return 'stop';
   if (r === 'tool-calls' || r === 'tool_calls' || r === 'tool_use') return 'tool_calls';
   if (r === 'length' || r === 'max_tokens'
       || r === 'max_output_tokens' || r === 'model_context_window_exceeded') return 'length';
+  // CLI 将 provider 的 refusal / content_filter / content-filter 统一为 refusal；
+  // 各协议出口再分别映射：OpenAI Chat → content_filter，Anthropic → refusal，Responses → incomplete/content_filter。
+  if (r === 'refusal' || r === 'content_filter' || r === 'content-filter') return 'refusal';
   if (r === 'error' || /^(?:network|connection|upstream)[-_\s]?error$/.test(r)) return 'upstream_error';
   return r;
 }
@@ -121,6 +148,7 @@ export const OPENAI_FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'c
 //     一轮回答（provider 若稳定返回 other 会重试到上限后整轮失败）。
 export function toOpenAIFinishReason(finishReason) {
   if (finishReason === 'pause_turn') return 'length';
+  if (finishReason === 'refusal') return 'content_filter';
   if (finishReason === 'upstream_error') return finishReason;
   if (OPENAI_FINISH_REASONS.has(finishReason)) return finishReason;
   log('warn', 'Unrecognized upstream finish reason', { reason: String(finishReason), mappedTo: 'stop' });

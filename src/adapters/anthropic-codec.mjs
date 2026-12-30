@@ -13,6 +13,8 @@ import {
   incompleteUpstreamDetail,
   incompleteUpstreamError,
   normalizeUsage,
+  applyCapturedCacheWriteTokens,
+  readCacheWriteTokensEvent,
   mapCcEventError,
 } from '../errors.mjs';
 import { createIdleWatchdog } from '../http.mjs';
@@ -309,6 +311,8 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
+  let capturedCacheWriteTokens = null;
+  let lastUsage = null;
   let noCacheTokens = -1;   // -1 = 上游未提供该字段，改用减法兜底
   let stopReason = null;
   // 归一化后的 finishReason（mapAnthropicStopReason 之前的值），用于判定「是否正常结束」
@@ -475,14 +479,14 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
             if (event.finishReason) {
               finishNorm = mapFinishReason(event.finishReason);
               stopReason = mapAnthropicStopReason(finishNorm);
+              ctx.finishReason = finishNorm;
             }
             const u = event.totalUsage || event.usage;
             if (u) {
-              normalizeUsage(u);
+              lastUsage = u;
               inputTokens = u.inputTokens ?? inputTokens;
               outputTokens = u.outputTokens ?? outputTokens;
               cachedInputTokens = u.cachedInputTokens ?? cachedInputTokens;
-              cacheWriteTokens = u.inputTokenDetails?.cacheWriteTokens ?? cacheWriteTokens;
               if (typeof u.inputTokenDetails?.noCacheTokens === 'number') {
                 noCacheTokens = u.inputTokenDetails.noCacheTokens;
               }
@@ -506,7 +510,14 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
             break;
           }
 
-          case 'reasoning-end': case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+          case 'cache-write-tokens': {
+            const cw = readCacheWriteTokensEvent(event);
+            if (cw !== null) capturedCacheWriteTokens = cw;
+            break;
+          }
+
+          case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+          case 'file': case 'source': case 'abort':
             // Silent - no user-visible content
             break;
           default:
@@ -515,6 +526,18 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
         }
       }
     }
+
+    // 事件按最后一个有效值处理；usage 的正值优先，最终统一归一化。
+    const finalRoundUsage = lastUsage || {};
+    applyCapturedCacheWriteTokens(finalRoundUsage, capturedCacheWriteTokens);
+    normalizeUsage(finalRoundUsage);
+    if (lastUsage) {
+      inputTokens = finalRoundUsage.inputTokens ?? inputTokens;
+      outputTokens = finalRoundUsage.outputTokens ?? outputTokens;
+      cachedInputTokens = finalRoundUsage.cachedInputTokens ?? cachedInputTokens;
+      noCacheTokens = finalRoundUsage.inputTokenDetails?.noCacheTokens ?? noCacheTokens;
+    }
+    cacheWriteTokens = finalRoundUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
 
     // 无论上游是否回报 usage，都把本地计数同步进 ctx（零输出判定与超时日志依赖它）。
     // 注意：ctx.inputTokens 保存的是上游原始总数，仅供日志排查；
@@ -548,7 +571,7 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
         log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
         yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: incompleteUpstreamError(incomplete).body.error })}\n\n`;
       // 输出 token 为 0 时记为错误，避免下游异常计费
-      } else if (outputTokens === 0) {
+      } else if (outputTokens === 0 && finishNorm !== 'refusal') {
         yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Empty response from upstream (zero output tokens)' }, retry_after: 10 })}\n\n`;
       } else {
         // 搜索循环：前几轮的 usage 记在 ctx.usageCarry，这里一并汇总（下游只看这一条 message_delta 计费）

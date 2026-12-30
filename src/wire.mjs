@@ -18,6 +18,8 @@ import {
   toOpenAIFinishReason,
   incompleteUpstreamDetail,
   normalizeUsage,
+  readCacheWriteTokensEvent,
+  applyCapturedCacheWriteTokens,
   mapCcEventError,
 } from './errors.mjs';
 import { upstreamFetch } from './transport.mjs';
@@ -340,6 +342,7 @@ export function createSseTranslator(model, completionId, created) {
   // 只承载「上游连接失败族」的 finishReason（见 toOpenAIFinishReason 的说明）：
   // 不认识的结束原因折成 stop 正常收尾，不再进这里。
   let usage = null;
+  let capturedCacheWriteTokens = null;
   let toolCallIndex = 0;
 
   return {
@@ -348,6 +351,7 @@ export function createSseTranslator(model, completionId, created) {
     inputTokens: 0,
     outputTokens: 0,
     cachedInputTokens: 0,
+    get stopReason() { return finishReason; },
     /** 解析一行 NDJSON，返回 OpenAI chunk 数组 */
     parseLine(line) {
       const trimmed = line.trim();
@@ -417,8 +421,11 @@ export function createSseTranslator(model, completionId, created) {
 
         case 'finish': {
           sawFinish = true;
-          const fr = toOpenAIFinishReason(finishReason || mapFinishReason(event.finishReason || 'stop'));
+          if (event.finishReason) finishReason = mapFinishReason(event.finishReason);
+          else if (!finishReason) finishReason = 'stop';
+          const fr = toOpenAIFinishReason(finishReason);
           const u = event.totalUsage || usage || {};
+          applyCapturedCacheWriteTokens(u, capturedCacheWriteTokens);
           normalizeUsage(u);
           this.inputTokens = u.inputTokens ?? 0;
           this.outputTokens = u.outputTokens ?? 0;
@@ -462,7 +469,13 @@ export function createSseTranslator(model, completionId, created) {
           break;
         }
 
-        case 'reasoning-end': case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+        case 'cache-write-tokens':
+          capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? capturedCacheWriteTokens;
+          applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
+          break;
+
+        case 'reasoning-end': case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end': case 'tool-error': case 'text-end':
+        case 'file': case 'source': case 'abort':
           // Silent - no user-visible content
           break;
         default:
