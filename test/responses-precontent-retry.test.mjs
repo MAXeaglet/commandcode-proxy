@@ -86,3 +86,53 @@ test('重试再次断流时安全结束', async () => {
   const r = await run([reset], { CC_PRECONTENT_RETRY_MAX: '1' });
   assert.equal(r.calls, 2); assert.match(r.text, /response.failed/);
 });
+
+test('流内明确错误后立即结束，连接停住或断开都不重试', async () => {
+  for (const disconnect of [false, true]) {
+    const r = await run([res => {
+      res.write(event({ type: 'error', error: { message: 'explicit upstream failure', statusCode: 503 } }));
+      if (disconnect) setTimeout(() => res.socket?.destroy(), 30);
+    }, good]);
+    assert.equal(r.calls, 1);
+    assert.match(r.text, /explicit upstream failure/);
+    assert.match(r.text, /response.failed/);
+  }
+});
+
+test('未单独配置时继承上游重试开关，显式配置可覆盖', async () => {
+  const disabled = await run([stall, good], { CC_UPSTREAM_RETRY_MAX: '0' });
+  assert.equal(disabled.calls, 1);
+  const enabled = await run([stall, good], { CC_UPSTREAM_RETRY_MAX: '0', CC_PRECONTENT_RETRY_MAX: '1' });
+  assert.equal(enabled.calls, 2); assert.match(enabled.text, /response.completed/);
+});
+
+test('关闭重试时推理在上游结束前实时到达', async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const upstream = await startMockUpstream({ async onRequest(req, res) {
+    if (req.url !== '/v1/generate') return false;
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+    res.write(event({ type: 'reasoning-delta', text: 'live-thinking' }));
+    await gate;
+    res.end(event({ type: 'text-delta', text: 'done' }) + finish);
+    return true;
+  } });
+  const proxy = await startProxy({ upstreamPort: upstream.port, env: { CC_UPSTREAM_RETRY_MAX: '0', CC_STREAM_IDLE_MS: '3000' } });
+  try {
+    const response = await proxy.post('/v1/responses', request, { Authorization: 'Bearer user_test' });
+    const reader = response.body.getReader();
+    let text = '';
+    let timedOut = false;
+    const deadline = setTimeout(() => { timedOut = true; release(); }, 2000);
+    while (!text.includes('live-thinking')) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += new TextDecoder().decode(chunk.value);
+    }
+    clearTimeout(deadline);
+    assert.equal(timedOut, false, '推理必须在上游结束前到达');
+    assert.match(text, /live-thinking/);
+    assert.doesNotMatch(text, /response.completed/);
+    release(); await reader.cancel();
+  } finally { release(); await proxy.kill(); await upstream.close(); }
+});

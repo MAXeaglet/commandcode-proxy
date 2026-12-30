@@ -725,13 +725,15 @@ so the proxy can absorb the blip internally instead of making the client eat a 5
   false); ③ the client is still connected; ④ the retry cap is not reached.
 - Once any header or event has gone downstream, the proxy **never retries** — the semantics are already committed and a
   retry would duplicate text.
-- `STREAM_IDLE_TIMEOUT` (the `429` "reduce your context" signal) is deliberately passed through and is **never retried**.
+- For Chat Completions, `STREAM_IDLE_TIMEOUT` is passed through and never retried. Responses streams may retry an idle timeout before content is committed.
 - If an upstream `error` event (`429` / `503` …) has already been parsed, the proxy does **not** retry, and if the
   connection then drops it still surfaces that semantic error instead of overwriting it with a transport `502`
   (reporting "upstream at capacity" as "the proxy broke" would be misleading).
 - A client that disconnects during the backoff abandons the retry — the client is gone, another upstream call would
   only burn quota.
 - Retries are invisible to the client: it sees a single `200` whose body comes from the attempt that succeeded.
+
+Responses streaming inherits `CC_UPSTREAM_RETRY_MAX` unless `CC_PRECONTENT_RETRY_MAX` overrides it (maximum 10). When retries are enabled, reasoning events are buffered until text or a tool call is emitted, or the 256 KiB threshold is reached; this delays reasoning to allow a retry. Set the retry limit to `0` for real-time reasoning.
 
 | Env var | Default | Description |
 |---|---|---|

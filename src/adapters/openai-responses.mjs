@@ -95,7 +95,7 @@ export async function handleResponses(req, res) {
   let translator = null;
   let precontentRetries = 0;
   const parsedRetryMax = Number.parseInt(process.env.CC_PRECONTENT_RETRY_MAX ?? '', 10);
-  const precontentRetryMax = Number.isFinite(parsedRetryMax) && parsedRetryMax >= 0 ? Math.min(parsedRetryMax, 10) : 2;
+  const precontentRetryMax = Number.isFinite(parsedRetryMax) && parsedRetryMax >= 0 ? Math.min(parsedRetryMax, 10) : Math.min(UPSTREAM_RETRY_MAX, 10);
 
   res.on('close', () => {
     if (res.writableEnded) return;
@@ -187,7 +187,7 @@ export async function handleResponses(req, res) {
       const pendingLimit = 256 * 1024;
       let pending = [];
       let pendingBytes = 0;
-      let committed = false;
+      let committed = precontentRetryMax === 0;
       const queue = async (events) => {
         if (!events || !events.length) return;
         if (committed) { await writeEvents(events); return; }
@@ -239,7 +239,7 @@ export async function handleResponses(req, res) {
       try {
         attempts: while (!aborted) {
           try {
-            while (true) {
+            readStream: while (true) {
               const { done, value } = await Promise.race([reader.read(), idle.arm()]);
               if (done || aborted || res.destroyed) break;
               bytesReceived += value.length;
@@ -251,12 +251,15 @@ export async function handleResponses(req, res) {
                 for (const line of lines) {
                   await queue(translator.parseLine(line));
                   if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
+                  if (translator.upstreamError) break readStream;
                 }
               }
             }
             if (aborted || res.destroyed) break;
-            buffer += decoder.decode();
-            if (buffer.trim()) await queue(translator.parseLine(buffer));
+            if (!translator.upstreamError) {
+              buffer += decoder.decode();
+              if (buffer.trim()) await queue(translator.parseLine(buffer));
+            }
             if (translator.upstreamError) {
               await fail(translator.upstreamError.body.error.message);
             } else if (incompleteUpstreamDetail(translator.sawFinish, translator.stopReason)) {
