@@ -32,7 +32,7 @@ import { handleResponses } from './adapters/openai-responses.mjs';
 
 export async function handleModels(req, res) {
   const apiKey = getApiKey(req.headers);
-  const models = (await fetchModels(apiKey)).filter(m => m && !isDisabledModel(m.id));
+  const models = (await fetchModels(apiKey)).filter(m => m && (CFG.primaryModelGuard !== true || !isDisabledModel(m.id)));
   const now = nowUnix();
   sendJSON(res, 200, {
     object: 'list',

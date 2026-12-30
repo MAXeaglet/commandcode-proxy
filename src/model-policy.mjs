@@ -43,7 +43,7 @@ export function readPrimaryModelFromToml(path) {
 }
 
 export function getPrimaryModel() {
-  if (!CFG.primaryModelGuard) return '';
+  if (CFG.primaryModelGuard !== true) return '';
   return readPrimaryModelFromToml(expandHomePath(CFG.primaryModelConfig));
 }
 
@@ -51,6 +51,7 @@ export function getPrimaryModel() {
  * 返回生效模型；若请求被策略拒绝，调用 reportBlocked(message) 写入协议原生错误并返回 null。
  */
 export function applyModelPolicy(requestedModel, path, reportBlocked) {
+  if (CFG.primaryModelGuard !== true) return requestedModel;
   const requested = String(requestedModel ?? '').trim();
   if (isDisabledModel(requested)) {
     log('warn', 'Blocked GPT/OpenAI Codex model request', { path, model: requested });
@@ -58,6 +59,11 @@ export function applyModelPolicy(requestedModel, path, reportBlocked) {
     return null;
   }
   const primary = getPrimaryModel();
+  if (primary && isDisabledModel(primary)) {
+    log('warn', 'Blocked GPT/OpenAI Codex primary model', { path, model: primary });
+    reportBlocked(disabledModelMessage(primary));
+    return null;
+  }
   if (primary && requested && requested !== primary) {
     log('warn', 'Rewrote auxiliary model to current primary model', {
       path, requestedModel: requested, model: primary,

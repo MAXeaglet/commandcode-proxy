@@ -93,7 +93,7 @@ commandcode/
 | `HOST` | `0.0.0.0` | 监听地址 → `host` |
 | `CC_API_BASE` | `https://api.commandcode.ai` | 上游地址 → `apiBase` |
 | `CC_UPSTREAM_PROXY` | 空 | 让**发往 CC 上游**的请求走 HTTP 代理（仅 `http://` CONNECT），见下文「上游代理」→ `upstreamProxy` |
-| `CC_PRIMARY_MODEL_GUARD` | `false` | 开启可选模型守卫：本地拦截 GPT/OpenAI Codex，并让非 GPT 请求跟随主模型 → `primaryModelGuard` |
+| `CC_PRIMARY_MODEL_GUARD` | `false` | 设为 `true` 时拦截 GPT/OpenAI Codex，并让非 GPT 请求跟随主模型；主模型被禁用时也会拒绝请求 → `primaryModelGuard` |
 | `CC_PRIMARY_MODEL_CONFIG` | `~/.codex/config.toml` | 主模型配置文件路径，**只读顶层 `model`**，绝不修改文件 → `primaryModelConfig` |
 | `PROJECT_SLUG` | `cc-proxy` | `x-project-slug` → `projectSlug` |
 | `LOG_FILE` | 空 | 日志文件 → `logFile`（**同步写**，见[其它注意事项](#其它注意事项)）|

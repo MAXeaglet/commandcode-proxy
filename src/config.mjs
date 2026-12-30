@@ -56,7 +56,7 @@ export function loadConfig() {
   if (process.env.CC_CLI_SESSION_MODE) defaults.cliSessionMode = process.env.CC_CLI_SESSION_MODE;
   if (process.env.CC_EMPTY_SYSTEM_PLACEHOLDER) defaults.emptySystemPlaceholder = process.env.CC_EMPTY_SYSTEM_PLACEHOLDER !== 'false';
   if (process.env.CC_UPSTREAM_PROXY) defaults.upstreamProxy = process.env.CC_UPSTREAM_PROXY;
-  if (process.env.CC_PRIMARY_MODEL_GUARD !== undefined) defaults.primaryModelGuard = process.env.CC_PRIMARY_MODEL_GUARD !== 'false';
+  if (process.env.CC_PRIMARY_MODEL_GUARD !== undefined) defaults.primaryModelGuard = process.env.CC_PRIMARY_MODEL_GUARD === 'true';
   if (process.env.CC_PRIMARY_MODEL_CONFIG !== undefined) defaults.primaryModelConfig = process.env.CC_PRIMARY_MODEL_CONFIG;
   if (process.env.CC_WEB_SEARCH !== undefined) defaults.webSearch = process.env.CC_WEB_SEARCH === '1';
 

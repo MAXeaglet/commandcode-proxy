@@ -1,5 +1,5 @@
 // 本地模型策略：
-// 1) GPT / OpenAI Codex 系列无条件失败；
+// 1) 开启时 GPT / OpenAI Codex 系列失败；
 // 2) 不做全局白名单，非 GPT 模型允许手动切换；
 // 3) 辅助请求的 model 与 Codex 当前主模型不一致时，强制改回主模型。
 import { test } from 'node:test';
@@ -18,8 +18,40 @@ function makePrimaryConfig(model) {
   return { dir, path };
 }
 
+const protocolRequests = [
+  ['/v1/chat/completions', AUTH, { model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }],
+  ['/v1/responses', AUTH, { model: 'gpt-6-luna', input: 'hi' }],
+  ['/v1/messages', { 'x-api-key': 'user_test' }, { model: 'gpt-6-luna', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }],
+];
+
+test('默认关闭时三个协议原样转发 GPT，不读取主模型来改写', async () => {
+  const cfg = makePrimaryConfig('deepseek/example');
+  const s = await setup({ env: { CC_PRIMARY_MODEL_GUARD: undefined, CC_PRIMARY_MODEL_CONFIG: cfg.path } });
+  try {
+    for (const [path, headers, body] of protocolRequests) {
+      const r = await s.proxy.post(path, body, headers);
+      assert.equal(r.status, 200, path);
+      assert.equal(s.mock.lastGenerate().body.params.model, body.model, path);
+      await r.text();
+    }
+  } finally { await s.close(); rmSync(cfg.dir, { recursive: true, force: true }); }
+});
+
+test('启用时禁止使用配置中的 GPT 主模型作为重写目标', async () => {
+  const cfg = makePrimaryConfig('openai/gpt-5.5');
+  const s = await setup({ env: { CC_PRIMARY_MODEL_GUARD: 'true', CC_PRIMARY_MODEL_CONFIG: cfg.path } });
+  try {
+    for (const [path, headers, body] of protocolRequests) {
+      const r = await s.proxy.post(path, { ...body, model: 'deepseek/example' }, headers);
+      assert.equal(r.status, 400, path);
+      assert.match(await r.text(), /openai\/gpt-5\.5/, path);
+    }
+    assert.equal(s.mock.generateCount(), 0);
+  } finally { await s.close(); rmSync(cfg.dir, { recursive: true, force: true }); }
+});
+
 test('GPT / OpenAI Codex 在三个协议入口都返回 400 model_disabled', async () => {
-  const s = await setup();
+  const s = await setup({ env: { CC_PRIMARY_MODEL_GUARD: 'true' } });
   try {
     const requests = [
       ['/v1/chat/completions', AUTH, { model: 'gpt-6-luna', messages: [{ role: 'user', content: 'hi' }] }],
@@ -110,8 +142,9 @@ test('未启用主模型守卫时，普通非 GPT 模型（含测试模型 m）�
   } finally { await s.close(); }
 });
 
-test('/v1/models 只隐藏 GPT/OpenAI Codex，保留其他可切换模型', async () => {
-  const s = await setup({ env: { CC_USE_PROVIDER_MODELS: 'true' }, onRequest: (req, res) => {
+for (const setting of [undefined, 'false', '1', 'true']) test(`/v1/models 守卫设置为 ${setting} 时的 GPT 可见性`, async () => {
+  const enabled = setting === 'true';
+  const s = await setup({ env: { CC_USE_PROVIDER_MODELS: 'true', CC_PRIMARY_MODEL_GUARD: setting }, onRequest: (req, res) => {
     if (req.url && req.url.startsWith('/provider/v1/models')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ catalogVersion: 'test-v1', data: [
@@ -128,9 +161,9 @@ test('/v1/models 只隐藏 GPT/OpenAI Codex，保留其他可切换模型', asyn
     const r = await s.proxy.get('/v1/models', { headers: AUTH });
     assert.equal(r.status, 200);
     const ids = (await r.json()).data.map(m => m.id);
-    assert.ok(!ids.includes('gpt-6-luna'));
-    assert.ok(!ids.includes('openai/gpt-5.5'));
-    assert.ok(!ids.includes('codex-auto-review'));
+    assert.equal(ids.includes('gpt-6-luna'), !enabled);
+    assert.equal(ids.includes('openai/gpt-5.5'), !enabled);
+    assert.equal(ids.includes('codex-auto-review'), !enabled);
     assert.ok(ids.includes('deepseek/deepseek-v4.1-flash'));
     assert.ok(ids.includes('moonshotai/Kimi-K3.1-Pro'));
   } finally { await s.close(); }
