@@ -471,7 +471,6 @@ export async function handleMessages(req, res) {
                   round.sawFinish = true;
                   round.finishReason = mapFinishReason(event.finishReason || 'stop');
                   if (event.totalUsage || event.usage) round.usage = event.totalUsage || event.usage;
-                  applyCapturedCacheWriteTokens(round.usage, round.capturedCacheWriteTokens);
                   break;
                 case 'error':
                   lastCcEvent = event.type;
@@ -492,7 +491,6 @@ export async function handleMessages(req, res) {
                 case 'reasoning-start': case 'reasoning-end':
                 case 'cache-write-tokens':
                   round.capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? round.capturedCacheWriteTokens;
-                  applyCapturedCacheWriteTokens(round.usage, round.capturedCacheWriteTokens);
                   break;
                 case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
                 case 'tool-error': case 'file': case 'source': case 'abort':
@@ -581,12 +579,12 @@ export async function handleMessages(req, res) {
         // usage 跨轮累加。input_tokens 只计非缓存部分（Anthropic 语义）；CC 未回报 usage 时按
         // 内容长度估算输出 token，避免客户端展示/记账为 0
         const u = r.usage || {};
-        normalizeUsage(u);
         applyCapturedCacheWriteTokens(u, r.capturedCacheWriteTokens);
+        normalizeUsage(u);
         const estOut = Math.max(1,
           Math.ceil((r.text.length + r.thinking.length) / 4) + (r.toolCalls ? r.toolCalls.length * 20 : 0));
         agg.input += anthropicInputTokens(u);
-        agg.output += u.outputTokens || estOut;
+        agg.output += u.outputTokens ?? estOut;
         agg.cached += u.cachedInputTokens ?? 0;
         agg.cacheWrite += u.inputTokenDetails?.cacheWriteTokens ?? 0;
         finishReason = r.finishReason;

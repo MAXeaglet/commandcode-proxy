@@ -20,6 +20,9 @@ export function normalizeUsage(u) {
   if (!ot) {  // 0, null, undefined, NaN → zero input + cached (anti false billing)
     u.inputTokens = 0;
     u.cachedInputTokens = 0;
+    if (u.outputTokens != null && u.inputTokenDetails) {
+      u.inputTokenDetails = { ...u.inputTokenDetails, cacheReadTokens: 0, cacheWriteTokens: 0, noCacheTokens: 0 };
+    }
   }
 }
 

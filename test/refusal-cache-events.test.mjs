@@ -168,3 +168,53 @@ test('上游扩展事件不产生 Unknown CC event type 日志', async () => {
     assert.ok(!logs.includes('Unknown CC event type'), logs);
   } finally { await s.close(); }
 });
+
+function sseEvent(text, name) {
+  const lines = text.split('\n\n');
+  const block = lines.find(line => line.startsWith(`event: ${name}\n`));
+  assert.ok(block, `missing ${name}: ${text}`);
+  return JSON.parse(block.split('\n').find(line => line.startsWith('data: ')).slice(6));
+}
+
+for (const [label, events, expected] of [
+  ['事件先于零 usage', [{ type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 100, outputTokens: 3, inputTokenDetails: { cacheWriteTokens: 0 } } }], 42],
+  ['正 usage 先于事件', [{ type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 100, outputTokens: 3, inputTokenDetails: { cacheWriteTokens: 10 } } }, { type: 'cache-write-tokens', cacheWriteTokens: 42 }], 10],
+  ['重复事件最后有效值', [{ type: 'cache-write-tokens', cacheWriteTokens: 11 }, { type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 100, outputTokens: 3 } }, { type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'cache-write-tokens', cacheWriteTokens: -1 }], 42],
+  ['没有 usage', [{ type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'finish', finishReason: 'stop' }], 42],
+]) {
+  test(`cache 写入：${label}，Anthropic 与 Responses 流式和非流式一致`, async () => {
+    const s = await setup({ ndjson: [{ type: 'text-delta', text: 'hello' }, ...events].map(JSON.stringify) });
+    try {
+      const body = { model: 'm', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] };
+      const a = await (await postAnthropic(s, body)).json();
+      const as = sseEvent(await (await postAnthropic(s, { ...body, stream: true })).text(), 'message_delta');
+      assert.equal(a.usage.cache_creation_input_tokens, expected);
+      assert.equal(as.usage.cache_creation_input_tokens, expected);
+      const r = await (await postResponses(s, { model: 'm', input: 'hi' })).json();
+      const rs = sseEvent(await (await postResponses(s, { model: 'm', input: 'hi', stream: true })).text(), 'response.completed');
+      assert.equal(r.usage.input_tokens_details.cache_write_tokens, expected);
+      assert.equal(rs.response.usage.input_tokens_details.cache_write_tokens, expected);
+    } finally { await s.close(); }
+  });
+}
+
+test('零输出 refusal：三协议清除全部缓存计数且 Anthropic 输出保持零', async () => {
+  const s = await setup({ ndjson: [
+    JSON.stringify({ type: 'cache-write-tokens', cacheWriteTokens: 42 }),
+    JSON.stringify({ type: 'finish', finishReason: 'refusal', totalUsage: { inputTokens: 100, outputTokens: 0, cachedInputTokens: 20, inputTokenDetails: { noCacheTokens: 38, cacheReadTokens: 20, cacheWriteTokens: 42 } } }),
+  ] });
+  try {
+    for (const stream of [false, true]) {
+      const chat = await postChat(s, { model: 'm', stream, messages: [{ role: 'user', content: 'hi' }] });
+      const c = stream ? JSON.parse((await chat.text()).split('\n').filter(x => x.startsWith('data: {')).map(x => x.slice(6)).find(x => JSON.parse(x).usage)) : await chat.json();
+      assert.equal(c.usage.prompt_tokens, 0);
+      assert.equal(c.usage.prompt_tokens_details.cached_tokens, 0);
+      const ar = await postAnthropic(s, { model: 'm', max_tokens: 100, stream, messages: [{ role: 'user', content: 'hi' }] });
+      const a = stream ? sseEvent(await ar.text(), 'message_delta') : await ar.json();
+      assert.deepEqual([a.usage.input_tokens, a.usage.output_tokens, a.usage.cache_read_input_tokens, a.usage.cache_creation_input_tokens], [0, 0, 0, 0]);
+      const rr = await postResponses(s, { model: 'm', stream, input: 'hi' });
+      const r = stream ? sseEvent(await rr.text(), 'response.incomplete').response : await rr.json();
+      assert.deepEqual([r.usage.input_tokens, r.usage.output_tokens, r.usage.input_tokens_details.cached_tokens, r.usage.input_tokens_details.cache_write_tokens], [0, 0, 0, 0]);
+    }
+  } finally { await s.close(); }
+});

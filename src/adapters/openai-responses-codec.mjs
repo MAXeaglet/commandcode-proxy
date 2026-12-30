@@ -542,7 +542,6 @@ export function createResponsesSseTranslator(model, responseId, created) {
           const u = event.totalUsage || event.usage || null;
           if (u) {
             normalizeUsage(u);
-            applyCapturedCacheWriteTokens(u, capturedCacheWriteTokens);
             usage = u;
             this.inputTokens = u.inputTokens || 0;
             this.outputTokens = u.outputTokens || 0;
@@ -570,7 +569,6 @@ export function createResponsesSseTranslator(model, responseId, created) {
 
         case 'cache-write-tokens':
           capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? capturedCacheWriteTokens;
-          applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
           break;
         default: break;
       }
@@ -578,6 +576,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
     },
     finish() {
       if (!createdSent) return [];
+      if (!usage && capturedCacheWriteTokens !== null) usage = {};
       applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
       const out = closeItem();
       // 上游没有正常走完 finish —— 不能报 response.completed（那是把截断谎报成完整）。

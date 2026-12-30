@@ -13,6 +13,7 @@ import {
   incompleteUpstreamDetail,
   incompleteUpstreamError,
   normalizeUsage,
+  applyCapturedCacheWriteTokens,
   readCacheWriteTokensEvent,
   mapCcEventError,
 } from '../errors.mjs';
@@ -310,6 +311,8 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
+  let capturedCacheWriteTokens = null;
+  let lastUsage = null;
   let noCacheTokens = -1;   // -1 = 上游未提供该字段，改用减法兜底
   let stopReason = null;
   // 归一化后的 finishReason（mapAnthropicStopReason 之前的值），用于判定「是否正常结束」
@@ -480,11 +483,10 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
             }
             const u = event.totalUsage || event.usage;
             if (u) {
-              normalizeUsage(u);
+              lastUsage = u;
               inputTokens = u.inputTokens ?? inputTokens;
               outputTokens = u.outputTokens ?? outputTokens;
               cachedInputTokens = u.cachedInputTokens ?? cachedInputTokens;
-              cacheWriteTokens = u.inputTokenDetails?.cacheWriteTokens ?? cacheWriteTokens;
               if (typeof u.inputTokenDetails?.noCacheTokens === 'number') {
                 noCacheTokens = u.inputTokenDetails.noCacheTokens;
               }
@@ -510,7 +512,7 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
 
           case 'cache-write-tokens': {
             const cw = readCacheWriteTokensEvent(event);
-            if (cw !== null) cacheWriteTokens = cw;
+            if (cw !== null) capturedCacheWriteTokens = cw;
             break;
           }
 
@@ -524,6 +526,18 @@ export async function* createAnthropicSseTranslator(response, model, messageId, 
         }
       }
     }
+
+    // 事件按最后一个有效值处理；usage 的正值优先，最终统一归一化。
+    const finalRoundUsage = lastUsage || {};
+    applyCapturedCacheWriteTokens(finalRoundUsage, capturedCacheWriteTokens);
+    normalizeUsage(finalRoundUsage);
+    if (lastUsage) {
+      inputTokens = finalRoundUsage.inputTokens ?? inputTokens;
+      outputTokens = finalRoundUsage.outputTokens ?? outputTokens;
+      cachedInputTokens = finalRoundUsage.cachedInputTokens ?? cachedInputTokens;
+      noCacheTokens = finalRoundUsage.inputTokenDetails?.noCacheTokens ?? noCacheTokens;
+    }
+    cacheWriteTokens = finalRoundUsage.inputTokenDetails?.cacheWriteTokens ?? 0;
 
     // 无论上游是否回报 usage，都把本地计数同步进 ctx（零输出判定与超时日志依赖它）。
     // 注意：ctx.inputTokens 保存的是上游原始总数，仅供日志排查；

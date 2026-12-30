@@ -314,7 +314,6 @@ export async function handleResponses(req, res) {
               sawFinish = true;
               finishReason = mapFinishReason(event.finishReason || 'stop');
               if (event.totalUsage || event.usage) usage = event.totalUsage || event.usage;
-              applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
               break;
             case 'error':
               lastCcEvent = event.type;
@@ -337,7 +336,6 @@ export async function handleResponses(req, res) {
             case 'cache-write-tokens':
               lastCcEvent = event.type;
               capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? capturedCacheWriteTokens;
-              applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
               break;
             case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
             case 'tool-error': case 'file': case 'source': case 'abort':
@@ -381,6 +379,7 @@ export async function handleResponses(req, res) {
         finishReason = 'stop'; sawFinish = false; upstreamError = null; toolCalls.length = 0; buf = '';
         capturedCacheWriteTokens = null;
         await readResponsesRound(roundResp);
+        if (!usage && capturedCacheWriteTokens !== null) usage = {};
         applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
         if (!upstreamError) break;
         const zeroOutput = !fullText && !thinkingText && !toolCalls.length;
