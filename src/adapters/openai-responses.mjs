@@ -69,9 +69,9 @@ export async function handleResponses(req, res) {
   }
 
   const stream = chatReq.stream === true;
-  const model = applyModelPolicy(chatReq.model || 'deepseek/deepseek-v4-flash', '/v1/responses', (message) => {
+  const model = await applyModelPolicy(chatReq.model || 'deepseek/deepseek-v4-flash', '/v1/responses', (message) => {
     sendResponsesError(res, 400, 'invalid_request_error', message, undefined, { code: 'model_disabled' });
-  });
+  }, apiKey);
   if (!model) return;
   chatReq.model = model;
   const responseId = newResponsesId('resp_');

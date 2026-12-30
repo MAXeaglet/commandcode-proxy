@@ -52,9 +52,9 @@ export async function handleChatCompletions(req, res) {
   }
 
   const stream = openaiReq.stream === true;
-  const model = applyModelPolicy(openaiReq.model || 'deepseek/deepseek-v4-flash', '/v1/chat/completions', (message) => {
+  const model = await applyModelPolicy(openaiReq.model || 'deepseek/deepseek-v4-flash', '/v1/chat/completions', (message) => {
     sendJSON(res, 400, { error: { message, type: 'invalid_request_error', code: 'model_disabled' } });
-  });
+  }, apiKey);
   if (!model) return;
   openaiReq.model = model;
   const completionId = `chatcmpl-${randomUUID().slice(0, 12)}`;

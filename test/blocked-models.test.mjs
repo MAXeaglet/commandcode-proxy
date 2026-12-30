@@ -1,7 +1,7 @@
 // 本地模型策略：
 // 1) 开启时 GPT / OpenAI Codex 系列失败；
 // 2) 不做全局白名单，非 GPT 模型允许手动切换；
-// 3) 辅助请求的 model 与 Codex 当前主模型不一致时，强制改回主模型。
+// 3) 上游目录内的非 GPT 模型允许手动切换；未知辅助模型才回落到 Codex 当前主模型。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -70,7 +70,7 @@ test('GPT / OpenAI Codex 在三个协议入口都返回 400 model_disabled', asy
   } finally { await s.close(); }
 });
 
-test('非 GPT 辅助请求不能绕过主模型：Kimi 会被改写成 DeepSeek', async () => {
+test('上游目录内的非 GPT 模型可手动选择，不被主模型守卫改写', async () => {
   const cfg = makePrimaryConfig('deepseek/deepseek-v4.1-flash');
   const s = await setup({ env: {
     CC_PRIMARY_MODEL_GUARD: 'true',
@@ -78,28 +78,92 @@ test('非 GPT 辅助请求不能绕过主模型：Kimi 会被改写成 DeepSeek'
   }});
   try {
     const chat = await s.proxy.post('/v1/chat/completions', {
-      model: 'moonshotai/Kimi-K3.1-Pro',
+      model: 'moonshotai/Kimi-K2.6',
       stream: true,
       messages: [{ role: 'user', content: 'hi' }],
     }, AUTH);
     assert.equal(chat.status, 200);
-    assert.equal(s.mock.lastGenerate().body.params.model, 'deepseek/deepseek-v4.1-flash');
+    assert.equal(s.mock.lastGenerate().body.params.model, 'moonshotai/Kimi-K2.6');
 
     const responses = await s.proxy.post('/v1/responses', {
-      model: 'moonshotai/Kimi-K3.1-Pro',
+      model: 'moonshotai/Kimi-K2.6',
       input: 'hi',
     }, AUTH);
     assert.equal(responses.status, 200);
-    assert.equal(s.mock.lastGenerate().body.params.model, 'deepseek/deepseek-v4.1-flash');
+    assert.equal(s.mock.lastGenerate().body.params.model, 'moonshotai/Kimi-K2.6');
 
     const anthropic = await s.proxy.post('/v1/messages', {
-      model: 'moonshotai/Kimi-K3.1-Pro',
+      model: 'moonshotai/Kimi-K2.6',
       max_tokens: 10,
       messages: [{ role: 'user', content: 'hi' }],
     }, { 'x-api-key': 'user_test' });
     assert.equal(anthropic.status, 200);
+    assert.equal(s.mock.lastGenerate().body.params.model, 'moonshotai/Kimi-K2.6');
+    assert.doesNotMatch(s.proxy.logs(), /Rewrote auxiliary model to current primary model/);
+  } finally {
+    await s.close();
+    rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('目录外的非 GPT 辅助模型回落到主模型，并剥离 CC Switch 路由前缀', async () => {
+  const cfg = makePrimaryConfig('ccs-commandcode/deepseek/deepseek-v4.1-flash');
+  const s = await setup({ env: {
+    CC_PRIMARY_MODEL_GUARD: 'true',
+    CC_PRIMARY_MODEL_CONFIG: cfg.path,
+  }});
+  try {
+    const r = await s.proxy.post('/v1/responses', {
+      model: 'some-auxiliary-model',
+      input: 'hi',
+    }, AUTH);
+    assert.equal(r.status, 200);
     assert.equal(s.mock.lastGenerate().body.params.model, 'deepseek/deepseek-v4.1-flash');
     assert.match(s.proxy.logs(), /Rewrote auxiliary model to current primary model/);
+  } finally {
+    await s.close();
+    rmSync(cfg.dir, { recursive: true, force: true });
+  }
+});
+
+test('动态目录中的 Muse / Kimi 在 CC Switch 前缀主模型下原样放行', async () => {
+  const cfg = makePrimaryConfig('ccs-commandcode/deepseek/deepseek-v4.1-flash');
+  const catalog = [
+    'deepseek/deepseek-v4.1-flash',
+    'meta/muse-ember-1.1',
+    'moonshotai/Kimi-K3.2-Flash',
+  ];
+  const s = await setup({
+    env: {
+      CC_PRIMARY_MODEL_GUARD: 'true',
+      CC_PRIMARY_MODEL_CONFIG: cfg.path,
+      CC_USE_PROVIDER_MODELS: 'true',
+    },
+    onRequest: (req, res) => {
+      if (req.url && req.url.startsWith('/provider/v1/models')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          catalogVersion: 'test-policy-v1',
+          data: catalog.map(id => ({ id })),
+        }));
+        return true;
+      }
+    },
+  });
+  try {
+    for (const model of ['meta/muse-ember-1.1', 'moonshotai/Kimi-K3.2-Flash']) {
+      const r = await s.proxy.post('/v1/responses', { model, input: 'hi' }, AUTH);
+      assert.equal(r.status, 200, model);
+      assert.equal(s.mock.lastGenerate().body.params.model, model, model);
+    }
+    const routed = await s.proxy.post('/v1/chat/completions', {
+      model: 'ccs-commandcode/meta/muse-ember-1.1',
+      stream: true,
+      messages: [{ role: 'user', content: 'hi' }],
+    }, AUTH);
+    assert.equal(routed.status, 200);
+    assert.equal(s.mock.lastGenerate().body.params.model, 'meta/muse-ember-1.1');
+    assert.doesNotMatch(s.proxy.logs(), /Rewrote auxiliary model to current primary model/);
   } finally {
     await s.close();
     rmSync(cfg.dir, { recursive: true, force: true });

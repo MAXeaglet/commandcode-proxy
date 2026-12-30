@@ -59,9 +59,9 @@ export async function handleMessages(req, res) {
   }
 
   const stream = anthropicReq.stream === true;
-  const model = applyModelPolicy(anthropicReq.model || 'claude-sonnet-4-6', '/v1/messages', (message) => {
+  const model = await applyModelPolicy(anthropicReq.model || 'claude-sonnet-4-6', '/v1/messages', (message) => {
     sendAnthropicError(res, 400, 'invalid_request_error', message);
-  });
+  }, apiKey);
   if (!model) return;
   anthropicReq.model = model;
 
