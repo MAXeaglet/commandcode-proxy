@@ -145,8 +145,20 @@ export function newResponsesId(prefix) {
 }
 
 const NAMESPACE_TOOL_SEPARATOR = '__';
+const MAX_WIRE_TOOL_NAME_LENGTH = 64;
+const WIRE_TOOL_HASH_LENGTH = 12;
 function flattenNamespacedToolName(namespace, name) {
-  return namespace ? namespace + NAMESPACE_TOOL_SEPARATOR + name : name;
+  const raw = namespace ? namespace + NAMESPACE_TOOL_SEPARATOR + name : name;
+  if (raw.length <= MAX_WIRE_TOOL_NAME_LENGTH) return raw;
+  // Command Code 要求线上工具名不超过 64 字符。哈希基于原始 namespace/name，
+  // 同一工具在请求定义、历史回填和回包还原时都会得到同一个可逆短名。
+  const digest = crypto.createHash('sha256')
+    .update(JSON.stringify([namespace || '', name]))
+    .digest('hex')
+    .slice(0, WIRE_TOOL_HASH_LENGTH);
+  const prefixLength = MAX_WIRE_TOOL_NAME_LENGTH - WIRE_TOOL_HASH_LENGTH - 1;
+  const prefix = raw.slice(0, prefixLength).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `${prefix}_${digest}`;
 }
 function splitNamespacedToolName(name, toolNamespaceMap) {
   if (!name || !(toolNamespaceMap instanceof Map)) return null;
@@ -200,7 +212,9 @@ export function convertResponsesToChat(respReq) {
           if (nt.type === 'custom') validateCustom(nt);
           const wireName = registerName(namespace, nt.name);
           declareName(wireName);
-          if (namespace || nt.type === 'custom') toolNamespaceMap.set(wireName, { namespace, name: nt.name, custom: nt.type === 'custom' });
+          if (namespace || nt.type === 'custom' || wireName !== nt.name) {
+            toolNamespaceMap.set(wireName, { namespace, name: nt.name, custom: nt.type === 'custom' });
+          }
           tools.push({
             type: 'function',
             function: {
@@ -216,7 +230,9 @@ export function convertResponsesToChat(respReq) {
         const wireName = registerName(t.namespace, name);
         if (!wireName) continue;
         declareName(wireName);
-        if (t.namespace || t.type === 'custom') toolNamespaceMap.set(wireName, { namespace: t.namespace, name, custom: t.type === 'custom' });
+        if (t.namespace || t.type === 'custom' || wireName !== name) {
+          toolNamespaceMap.set(wireName, { namespace: t.namespace, name, custom: t.type === 'custom' });
+        }
         tools.push({
           type: 'function',
           function: {

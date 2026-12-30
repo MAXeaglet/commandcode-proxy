@@ -11,6 +11,7 @@
 //   请求侧  <namespace>__<tool>（只含合法字符）
 //   响应侧  { name:"<tool>", namespace:"<namespace>" }
 // 后者已用真机 mock 验证：Codex 客户端会把它路由到真正的嵌套工具。
+// 线上名还必须不超过 64 字符；超长时使用稳定短名并保留可逆映射。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from './helpers.mjs';
@@ -178,4 +179,88 @@ test('历史 function_call 带 namespace 时，回填上游仍用合法线上名
     const tool = msgs.find(m => m.role === 'tool');
     assert.equal(tool.content[0].toolName, 'multi_agent_v1__spawn_agent');
   } finally { await s.close(); }
+});
+
+test('超过 64 字符的 MCP 工具名稳定缩短，并在回包时还原原始 name + namespace', async () => {
+  const longNamespace = 'mcp__blender-official';
+  const longTool = 'get_blendfile_summary_missing_files_for_cli';
+  const longDirect = 'mcp__long_direct_tool_' + 'x'.repeat(50);
+  assert.equal((longNamespace + '__' + longTool).length, 66);
+  assert.ok(longDirect.length > 64);
+
+  const request = {
+    model: 'm',
+    stream: false,
+    tools: [
+      {
+        type: 'namespace',
+        name: longNamespace,
+        tools: [{
+          type: 'function',
+          name: longTool,
+          parameters: { type: 'object', properties: { blend_file: { type: 'string' } } },
+        }],
+      },
+      { type: 'function', name: longDirect, parameters: { type: 'object', properties: {} } },
+    ],
+    tool_choice: { type: 'function', name: longTool, namespace: longNamespace },
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'inspect' }] },
+      {
+        type: 'function_call',
+        call_id: 'call_long_hist',
+        name: longTool,
+        namespace: longNamespace,
+        arguments: '{"blend_file":"a.blend"}',
+      },
+      { type: 'function_call_output', call_id: 'call_long_hist', output: '{"ok":true}' },
+    ],
+  };
+
+  let wireNamespaced;
+  let wireDirect;
+  const first = await setup();
+  try {
+    const r = await first.proxy.post('/v1/responses', request, AUTH);
+    assert.equal(r.status, 200);
+    const body = first.mock.lastGenerate().body;
+    [wireNamespaced, wireDirect] = body.params.tools.map(t => t.name);
+    assert.notEqual(wireNamespaced, `${longNamespace}__${longTool}`);
+    assert.ok(wireNamespaced.length <= 64);
+    assert.ok(wireDirect.length <= 64);
+    assert.notEqual(wireDirect, longDirect);
+    assert.match(wireNamespaced, LEGAL_TOOL_NAME);
+    assert.match(wireDirect, LEGAL_TOOL_NAME);
+    assert.notEqual(wireNamespaced, wireDirect);
+    assert.equal(body.params.tool_choice.name, wireNamespaced);
+
+    const assistant = body.params.messages.find(m => m.role === 'assistant');
+    const historyCall = assistant.content.find(c => c.type === 'tool-call');
+    assert.equal(historyCall.toolName, wireNamespaced);
+    const toolResult = body.params.messages.find(m => m.role === 'tool');
+    assert.equal(toolResult.content[0].toolName, wireNamespaced);
+  } finally { await first.close(); }
+
+  const second = await setup({ ndjson: [
+    JSON.stringify({ type: 'tool-call', toolCallId: 'call_long_ns', toolName: wireNamespaced, input: { blend_file: 'a.blend' } }),
+    JSON.stringify({ type: 'tool-call', toolCallId: 'call_long_direct', toolName: wireDirect, input: {} }),
+    JSON.stringify({ type: 'finish', finishReason: 'tool_calls', totalUsage: { inputTokens: 10, outputTokens: 4, cachedInputTokens: 0 } }),
+  ] });
+  try {
+    const r = await second.proxy.post('/v1/responses', request, AUTH);
+    assert.equal(r.status, 200);
+    const calls = (await r.json()).output.filter(item => item.type === 'function_call');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].name, longTool);
+    assert.equal(calls[0].namespace, longNamespace);
+    assert.equal(calls[1].name, longDirect);
+    assert.equal(calls[1].namespace, undefined);
+
+    const streamed = await second.proxy.post('/v1/responses', { ...request, stream: true }, AUTH);
+    assert.equal(streamed.status, 200);
+    const text = await streamed.text();
+    assert.match(text, new RegExp(`"name":"${longTool}"`));
+    assert.match(text, /"namespace":"mcp__blender-official"/);
+    assert.ok(!text.includes(wireNamespaced), '流式回包不能泄露缩短后的线上名');
+  } finally { await second.close(); }
 });
