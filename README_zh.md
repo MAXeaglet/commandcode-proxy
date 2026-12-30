@@ -392,6 +392,9 @@ Anthropic 客户端——依赖的是由 Anthropic 服务器执行的**服务端
 
 OpenAI **Responses API**（Codex、以及新版 OpenAI SDK 用的那套）。
 
+
+工具限制：namespace 函数名使用 `__` 打平；名称冲突时返回 HTTP 400。历史调用与结果必须具有唯一且匹配的 `call_id`，并提供完整结果。文本格式 custom 工具映射为带必填字符串 `input` 的函数，响应还原为 custom 调用；语法约束格式无法保证约束，因而拒绝。
+
 请求侧做转译：`input`（消息数组，item 可省略 `type`）、`instructions`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`、`tools`、`tool_choice` 都会映射进 CC 信封；响应按 Responses 形状返回（`object: "response"`、`output` 数组、`usage`、`status`）。流式为 SSE：
 `response.created` / `response.in_progress` / `response.output_item.added|done` / `response.content_part.added|done` / `response.output_text.delta|done` / `response.reasoning_summary_text.delta|done` / `response.function_call_arguments.delta|done`，收尾是 `response.completed`（被 `max_output_tokens` 截断时为 `response.incomplete`，出错为 `response.failed`）。
 

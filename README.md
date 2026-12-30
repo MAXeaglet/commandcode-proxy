@@ -409,6 +409,9 @@ and the request is re-sent upstream → the model continues in the same message
 
 OpenAI **Responses API** (what Codex and the newer OpenAI SDKs speak).
 
+
+Tool limitations: namespace function names are flattened with `__`; ambiguous names are rejected with HTTP 400. Historical calls and outputs require unique, matching `call_id` values and complete results. Text-format custom tools are mapped to functions with a required string `input`, then returned as custom calls; grammar-constrained custom formats are rejected because their constraints cannot be enforced.
+
 The request side is translated: `input` (message array; items may omit `type`), `instructions`, `max_output_tokens`, `temperature`, `top_p`, `reasoning`, `tools` and `tool_choice` all map onto the CC envelope; the response comes back in Responses shape (`object: "response"`, `output` array, `usage`, `status`). Streaming is SSE:
 `response.created` / `response.in_progress` / `response.output_item.added|done` / `response.content_part.added|done` / `response.output_text.delta|done` / `response.reasoning_summary_text.delta|done` / `response.function_call_arguments.delta|done`, terminated by `response.completed` (`response.incomplete` when truncated by `max_output_tokens`, `response.failed` on error).
 

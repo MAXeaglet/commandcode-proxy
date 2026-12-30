@@ -32,6 +32,7 @@ import { buildCcRequest, forwardToCC } from '../wire.mjs';
 import {
   newResponsesId,
   convertResponsesToChat,
+  ResponsesInputError,
   buildResponsesUsage,
   buildResponsesObject,
   sendResponsesError,
@@ -61,7 +62,14 @@ export async function handleResponses(req, res) {
     return;
   }
 
-  let chatReq = convertResponsesToChat(respReq);
+  let chatReq;
+  try {
+    chatReq = convertResponsesToChat(respReq);
+  } catch (e) {
+    if (!(e instanceof ResponsesInputError)) throw e;
+    sendResponsesError(res, 400, 'invalid_request_error', e.message);
+    return;
+  }
   if (!chatReq.messages.length) {
     sendResponsesError(res, 400, 'invalid_request_error', 'input is required');
     return;
@@ -82,6 +90,7 @@ export async function handleResponses(req, res) {
   };
   const ccBody = buildCcRequest(chatReq);
   const promptCacheKey = chatReq.prompt_cache_key;
+  const toolNamespaceMap = chatReq.toolNamespaceMap instanceof Map ? chatReq.toolNamespaceMap : new Map();
   // respReq 是 Codex/客户端送来的完整会话，比 chatReq 还大一份，及时释放避免内存驻留
   chatReq = null;
   respReq = null;
@@ -137,7 +146,7 @@ export async function handleResponses(req, res) {
     }
 
     if (stream) {
-      translator = createResponsesSseTranslator(model, responseId, created);
+      translator = createResponsesSseTranslator(model, responseId, created, toolNamespaceMap);
       let buffer = '';
       let started = false;
       const decoder = new TextDecoder();
@@ -432,7 +441,7 @@ export async function handleResponses(req, res) {
       runtimeState.consecutiveTimeouts = 0;
       echoOpts.finishReason = finishReason;
       sendJSON(res, 200, buildResponsesObject(
-        responseId, model, created, fullText, thinkingText, toolCalls, usage, echoOpts));
+        responseId, model, created, fullText, thinkingText, toolCalls, usage, echoOpts, toolNamespaceMap));
     }
   } catch (e) {
     if (e.name === 'AbortError' || e.code === 'ABORT_ERR') return;
