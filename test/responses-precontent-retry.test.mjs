@@ -1,0 +1,88 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { startMockUpstream, startProxy } from './helpers.mjs';
+
+const request = { model: 'm', stream: true, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }] };
+const event = (x) => JSON.stringify(x) + '\n';
+const finish = event({ type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 1, outputTokens: 1 } });
+
+async function run(actions, env = {}) {
+  let calls = 0, closed = 0;
+  const upstream = await startMockUpstream({ onRequest(req, res) {
+    if (req.url !== '/v1/generate') return false;
+    const action = actions[Math.min(calls++, actions.length - 1)];
+    res.on('close', () => closed++);
+    res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+    res.flushHeaders();
+    action(res);
+    return true;
+  } });
+  const proxy = await startProxy({ upstreamPort: upstream.port, env: { CC_STREAM_IDLE_MS: '120', CC_UPSTREAM_RETRY_BASE_MS: '10', ...env } });
+  try {
+    const response = await proxy.post('/v1/responses', request, { Authorization: 'Bearer user_test' });
+    const text = await response.text();
+    return { text, calls, closed };
+  } finally { await proxy.kill(); await upstream.close(); }
+}
+const good = res => res.end(event({ type: 'text-delta', text: '成功' }) + finish);
+const reasoning = res => res.end(event({ type: 'reasoning-delta', text: 'discard me' }));
+const stall = res => res.write(event({ type: 'start' }));
+
+test('首内容前截断重试丢弃推理并保持事件序号连续', async () => {
+  const r = await run([reasoning, good]);
+  assert.equal(r.calls, 2); assert.doesNotMatch(r.text, /discard me/);
+  assert.match(r.text, /成功/); assert.match(r.text, /response.completed/);
+  const sequences = [...r.text.matchAll(/"sequence_number":(\d+)/g)].map(x => Number(x[1]));
+  assert.deepEqual(sequences, sequences.map((_, i) => i));
+  assert.equal((r.text.match(/event: response.created/g) || []).length, 1);
+});
+
+test('首内容前超时重试并取消旧连接', async () => {
+  const r = await run([stall, good]);
+  assert.equal(r.calls, 2); assert.ok(r.closed >= 1); assert.match(r.text, /response.completed/);
+});
+
+test('预算耗尽以失败终态结束', async () => {
+  const r = await run([stall], { CC_PRECONTENT_RETRY_MAX: '1' });
+  assert.equal(r.calls, 2); assert.match(r.text, /response.failed/);
+});
+
+test('正文或工具输出后超时不重试', async () => {
+  for (const first of [
+    { type: 'text-delta', text: 'partial' },
+    { type: 'tool-call', toolCallId: 'test-call', toolName: 'test', input: {} },
+  ]) {
+    const r = await run([res => res.write(event(first)), good]);
+    assert.equal(r.calls, 1); assert.match(r.text, /response.failed/);
+  }
+});
+
+test('跨尝试重建 UTF-8 解码器，分片字符保持完整', async () => {
+  const partial = res => { res.write(Buffer.from([0xe4])); res.end(); };
+  const split = res => {
+    const b = Buffer.from(event({ type: 'text-delta', text: '中文' }) + finish);
+    const i = b.indexOf(Buffer.from('中文'));
+    res.write(b.subarray(0, i + 1)); setTimeout(() => res.end(b.subarray(i + 1)), 10);
+  };
+  const r = await run([partial, split]);
+  assert.equal(r.calls, 2); assert.match(r.text, /中文/); assert.doesNotMatch(r.text, /�/);
+  assert.match(r.text, /response.completed/);
+});
+
+test('首内容前传输中断可重试', async () => {
+  const reset = res => { res.write(event({ type: 'start' })); setTimeout(() => res.socket?.destroy(), 30); };
+  const r = await run([reset, good]);
+  assert.equal(r.calls, 2); assert.match(r.text, /response.completed/);
+});
+
+test('推理达到缓冲上限后视为提交，后续断流不重试', async () => {
+  const r = await run([res => res.end(event({ type: 'reasoning-delta', text: 'x'.repeat(270000) })), good]);
+  assert.equal(r.calls, 1); assert.match(r.text, /response.failed/);
+});
+
+
+test('重试再次断流时安全结束', async () => {
+  const reset = res => { res.write(event({ type: 'start' })); setTimeout(() => res.socket?.destroy(), 30); };
+  const r = await run([reset], { CC_PRECONTENT_RETRY_MAX: '1' });
+  assert.equal(r.calls, 2); assert.match(r.text, /response.failed/);
+});

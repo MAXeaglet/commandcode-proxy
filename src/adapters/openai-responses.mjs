@@ -93,6 +93,9 @@ export async function handleResponses(req, res) {
   let lastCcEvent = '';
   let reader = null;
   let translator = null;
+  let precontentRetries = 0;
+  const parsedRetryMax = Number.parseInt(process.env.CC_PRECONTENT_RETRY_MAX ?? '', 10);
+  const precontentRetryMax = Number.isFinite(parsedRetryMax) && parsedRetryMax >= 0 ? Math.min(parsedRetryMax, 10) : 2;
 
   res.on('close', () => {
     if (res.writableEnded) return;
@@ -108,41 +111,48 @@ export async function handleResponses(req, res) {
     await ensureInitialized(apiKey, abortController.signal);
     // 区域限制（403 region_restricted）代理端内部重试：与 /v1/messages 同口径，默认 3 次。
     // 只在 HTTP 非 200 且可重试时重试；普通 403（含 upgrade_required）不重试、不改状态码。
-    let ccResponse;
-    for (let regionAttempt = 0; ; regionAttempt++) {
-      ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
-      if (ccResponse.ok) break;
-      const errorText = await ccResponse.text().catch(() => '');
-      const mapped = mapCcError(ccResponse.status, errorText);
-      log('error', 'CC API error', {
-        status: ccResponse.status, path: '/v1/responses', code: mapped.code,
-        ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
-        ...(mapped.docs ? { docs: mapped.docs } : {}),
-        body: summarizeUpstreamError(errorText),
-      });
-      if (mapped.retryable && !aborted && regionAttempt < REGION_RETRY_MAX) {
-        upstreamRetryStats.rewinds++;
-        log('warn', 'Upstream region_restricted (403, Responses) - retrying proxy-side', {
-          path: '/v1/responses', code: mapped.code, status: mapped.status,
-          attempt: regionAttempt + 1, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
+    const openUpstream = async () => {
+      for (let regionAttempt = 0; ; regionAttempt++) {
+        const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
+        if (ccResponse.ok) return { response: ccResponse };
+        const errorText = await ccResponse.text().catch(() => '');
+        const mapped = mapCcError(ccResponse.status, errorText);
+        log('error', 'CC API error', {
+          status: ccResponse.status, path: '/v1/responses', code: mapped.code,
+          ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+          ...(mapped.docs ? { docs: mapped.docs } : {}),
+          body: summarizeUpstreamError(errorText),
         });
-        await sleep(UPSTREAM_RETRY_BASE_MS * (regionAttempt + 1));
-        continue;
+        if (mapped.retryable && !aborted && regionAttempt < REGION_RETRY_MAX) {
+          upstreamRetryStats.rewinds++;
+          log('warn', 'Upstream region_restricted (403, Responses) - retrying proxy-side', {
+            path: '/v1/responses', code: mapped.code, status: mapped.status,
+            attempt: regionAttempt + 1, maxAttempts: REGION_RETRY_MAX + 1, elapsedMs: Date.now() - startTime,
+          });
+          await sleep(UPSTREAM_RETRY_BASE_MS * (regionAttempt + 1));
+          continue;
+        }
+        const extra = (mapped.code === 'upgrade_required' || mapped.code === 'region_restricted')
+          ? { code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), ...(mapped.docs ? { docs: mapped.docs } : {}) }
+          : null;
+        return { error: mapped, extra };
       }
-      const extra = (mapped.code === 'upgrade_required' || mapped.code === 'region_restricted')
-        ? { code: mapped.code, ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}), ...(mapped.docs ? { docs: mapped.docs } : {}) }
-        : null;
-      sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, extra);
+    };
+    const initial = await openUpstream();
+    if (initial.error) {
+      const mapped = initial.error;
+      sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after, initial.extra);
       return;
     }
+    let ccResponse = initial.response;
 
     if (stream) {
       translator = createResponsesSseTranslator(model, responseId, created);
       let buffer = '';
       let started = false;
-      const decoder = new TextDecoder();
+      let decoder = new TextDecoder();
       reader = ccResponse.body.getReader();
-      const idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS);
+      let idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS);
       const SSE_HEADERS = {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -173,99 +183,121 @@ export async function handleResponses(req, res) {
         try { res.write(': keepalive\n\n'); } catch (e2) {}
       }, 5000);
 
+      // Only buffered reasoning is reversible. Bound the buffer and commit it when full.
+      const pendingLimit = 256 * 1024;
+      let pending = [];
+      let pendingBytes = 0;
+      let committed = false;
+      const queue = async (events) => {
+        if (!events || !events.length) return;
+        if (committed) { await writeEvents(events); return; }
+        pending.push(...events);
+        pendingBytes += events.reduce((n, event) => n + Buffer.byteLength(event), 0);
+        if (translator.hasCommittedOutput || pendingBytes >= pendingLimit) {
+          committed = true;
+          const batch = pending; pending = []; pendingBytes = 0;
+          await writeEvents(batch);
+        }
+      };
+      const resetTranslator = () => {
+        translator = createResponsesSseTranslator(model, responseId, created);
+        translator.start(); // created and in_progress were already sent
+        pending = []; pendingBytes = 0;
+      };
+      const retry = async (cause) => {
+        if (committed || precontentRetries >= precontentRetryMax || aborted || abortController.signal.aborted) return false;
+        // Do not await cancel: an outstanding read can otherwise hold up retry indefinitely.
+        try { reader.cancel().catch(() => {}); } catch {}
+        idle.dispose();
+        precontentRetries++;
+        upstreamRetryStats.rewinds++;
+        await sleep(UPSTREAM_RETRY_BASE_MS * precontentRetries);
+        if (aborted || abortController.signal.aborted) return false;
+        let next;
+        try { next = await openUpstream(); } catch (e) {
+          log('warn', 'Responses retry connection failed', { message: e.message });
+          return false;
+        }
+        if (next.error) {
+          resetTranslator();
+          await writeEvents(translator.fail(next.error.body.error.message));
+          return 'ended';
+        }
+        log('warn', 'Responses pre-content retry', { cause, attempt: precontentRetries + 1 });
+        resetTranslator();
+        reader = next.response.body.getReader();
+        decoder = new TextDecoder();
+        buffer = ''; bytesReceived = 0; lastCcEvent = '';
+        idle = createIdleWatchdog(STREAM_IDLE_TIMEOUT_MS);
+        return true;
+      };
+      const fail = async (message) => {
+        if (!committed) resetTranslator();
+        await writeEvents(translator.fail(message));
+      };
+
       try {
-        while (true) {
-          const result = await Promise.race([reader.read(), idle.arm()]);
-          const done = result.done;
-          const value = result.value;
-          if (done) break;
-          if (aborted || res.destroyed) break;
-          bytesReceived += value.length;
-
-          const chunkText = decoder.decode(value, { stream: true });
-          buffer += chunkText;
-          let lines = [];
-          if (chunkText.indexOf('\n') !== -1) {
-            lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-          }
-
-          for (const line of lines) {
-            const evts = translator.parseLine(line);
-            if (evts) await writeEvents(evts);
-            if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
-          }
-        }
-
-        if (!aborted) {
-          if (buffer.trim()) {
-            const evts = translator.parseLine(buffer);
-            if (evts) await writeEvents(evts);
-          }
-          if (translator.upstreamError) {
-            if (!started) {
-              sendResponsesError(res, translator.upstreamError.status,
-                translator.upstreamError.body.error.type, translator.upstreamError.body.error.message,
-                translator.upstreamError.body.retry_after,
-                (translator.upstreamError.code ? { code: translator.upstreamError.code } : null));
-              return;
+        attempts: while (!aborted) {
+          try {
+            while (true) {
+              const { done, value } = await Promise.race([reader.read(), idle.arm()]);
+              if (done || aborted || res.destroyed) break;
+              bytesReceived += value.length;
+              const chunkText = decoder.decode(value, { stream: true });
+              buffer += chunkText;
+              if (chunkText.includes('\n')) {
+                const lines = buffer.split('\n');
+                buffer = lines.pop() || '';
+                for (const line of lines) {
+                  await queue(translator.parseLine(line));
+                  if (translator.lastCcEvent) lastCcEvent = translator.lastCcEvent;
+                }
+              }
             }
-            const failed = translator.fail(translator.upstreamError.body.error.message);
-            if (failed.length) await writeEvents(failed);
-          } else if (translator.outputTokens === 0 && !translator.hasOutput) {
-            try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
-            if (!started) {
-              sendResponsesError(res, 429, 'rate_limit_error',
-                'Empty response from upstream (zero output tokens)', 10);
-              return;
+            if (aborted || res.destroyed) break;
+            buffer += decoder.decode();
+            if (buffer.trim()) await queue(translator.parseLine(buffer));
+            if (translator.upstreamError) {
+              await fail(translator.upstreamError.body.error.message);
+            } else if (incompleteUpstreamDetail(translator.sawFinish, translator.stopReason)) {
+              const outcome = await retry('upstream-fin-without-finish');
+              if (outcome === true) continue attempts;
+              if (outcome === 'ended') break;
+              if (committed) await writeEvents(translator.finish());
+              else await fail(incompleteUpstreamError(incompleteUpstreamDetail(translator.sawFinish, translator.stopReason)).body.error.message);
+            } else if (translator.outputTokens === 0 && !translator.hasOutput) {
+              await fail('Empty response from upstream (zero output tokens)');
+            } else {
+              if (!committed) { committed = true; await writeEvents(pending); pending = []; }
+              await writeEvents(translator.finish());
             }
-            // created 已随 200 先行发出，响应头按 200 提交后状态码改不回 429 ——
-            // 这里再调 sendResponsesError 会抛 ERR_HTTP_HEADERS_SENT（issue #56）。
-            // 按本文件既有失败口径走 response.failed：空响应绝不能经 finish() 包装成
-            // response.completed 谎报成功（与 #38/#39 修掉的静默截断同类）。
-            const failed = translator.fail('Empty response from upstream (zero output tokens)');
-            if (failed.length) await writeEvents(failed);
-            // 就地收尾：下面的 return 会跳过流式分支尾部的 res.end()，
-            // 漏掉这条客户端会挂在永不结束的 SSE 上。
-            if (!res.writableEnded) res.end();
-            return;
-          } else {
-            if (!started) { res.writeHead(200, SSE_HEADERS); started = true; }
-            for (const e2 of translator.finish()) res.write(e2);
-          }
-          runtimeState.consecutiveTimeouts = 0;
-        }
-      } catch (e) {
-        if (aborted) {
-          try { reader.cancel().catch(() => {}); } catch (e2) {}
-        } else if (e.message === 'STREAM_IDLE_TIMEOUT') {
-          log('warn', 'Stream idle timeout', {
-            path: '/v1/responses', model, streaming: true, timeoutMs: STREAM_IDLE_TIMEOUT_MS,
-            elapsedMs: Date.now() - startTime, bytesReceived, lastCcEvent: lastCcEvent || '(none)',
-          });
-          runtimeState.consecutiveTimeouts++;
-          const timeoutMsg = runtimeState.consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
-            ? 'Response timeout - try reducing context length (summarize earlier messages)'
-            : 'Response timeout - request timed out';
-          if (!started) { sendResponsesError(res, 429, 'rate_limit_error', timeoutMsg, 5); return; }
-          if (!res.writableEnded) {
-            // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
-            try { res.end(translator.errorEvent(timeoutMsg)); } catch (e2) {}
-          }
-        } else {
-          log('error', 'Stream error', { message: e.message, path: '/v1/responses' });
-          try { abortController.abort(); } catch (e2) {}
-          if (!started) {
-            sendResponsesError(res, 502, 'proxy_error', 'Upstream error: ' + e.message, 10);
-            return;
-          }
-          if (!res.writableEnded) {
-            try { res.write(translator.errorEvent(e.message)); } catch (e2) {}
+            runtimeState.consecutiveTimeouts = 0;
+            break;
+          } catch (e) {
+            if (aborted || res.destroyed) break;
+            const timeout = e.message === 'STREAM_IDLE_TIMEOUT';
+            if (timeout || isRetryableUpstreamError(e)) {
+              const outcome = await retry(timeout ? 'idle-stall' : 'upstream-terminated');
+              if (outcome === true) continue attempts;
+              if (outcome === 'ended') break;
+            }
+            if (timeout) {
+              runtimeState.consecutiveTimeouts++;
+              const message = runtimeState.consecutiveTimeouts >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
+                ? 'Response timeout - try reducing context length (summarize earlier messages)'
+                : 'Response timeout - request timed out';
+              await fail(message);
+            } else {
+              log('error', 'Stream error', { message: e.message, path: '/v1/responses' });
+              await fail('Upstream stream disconnected');
+            }
+            break;
           }
         }
       } finally {
         clearInterval(heartbeat);
         idle.dispose();
+        try { if (reader) reader.cancel().catch(() => {}); } catch {}
       }
 
       if (!res.writableEnded) res.end();
