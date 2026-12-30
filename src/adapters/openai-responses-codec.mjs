@@ -94,13 +94,15 @@ export function splitToolOutput(output) {
   }
   return { text: texts.filter(Boolean).join('\n'), images };
 }
-// 单条请求内"工具截图"的总字节预算。工具截图会随每一轮请求全量重传，是内存与首字延迟的
+// Responses 请求内图片的总字节预算。默认仅计工具截图；显式配置时也计用户图片。
+// 工具截图会随每一轮请求全量重传，是内存与首字延迟的
 // 头号杀手：真机实测一个 Codex 会话里 11 张截图 ≈5.5MB base64，配合 README 记录的内存放大
 // ×5.1~7.4，把 1GB 的机器打到 global OOM（node anon-rss 532MB，内核把整机拖死）。
 // 策略：从**最新**往回保留，预算内照发，超预算的老图替换成占位说明 —— 让模型知道有图被丢，
 // 而不是以为历史里本来就没图。CC_MAX_TOOL_IMAGE_MB=0 关闭该行为。
+const configuredImageBudget = process.env.CC_MAX_TOOL_IMAGE_MB ?? process.env.CC_MAX_IMAGE_MB;
 export const MAX_TOOL_IMAGE_BYTES = (() => {
-  const mb = Number.parseFloat(process.env.CC_MAX_TOOL_IMAGE_MB ?? '6');
+  const mb = Number.parseFloat(configuredImageBudget ?? '6');
   return Number.isFinite(mb) && mb > 0 ? Math.round(mb * 1024 * 1024) : 0;
 })();
 
@@ -109,7 +111,9 @@ export function trimToolImages(messages) {
   const refs = [];
   for (const m of messages) {
     if (!Array.isArray(m.content)) continue;
-    for (const part of m.content) if (part && part._toolImage) refs.push({ m, part });
+    for (const part of m.content) {
+      if (part && (part._toolImage || (configuredImageBudget !== undefined && part.type === 'image_url'))) refs.push({ m, part });
+    }
   }
   if (!refs.length) return;
   const keep = new Set();
@@ -124,10 +128,13 @@ export function trimToolImages(messages) {
     if (keep.has(i)) continue;
     const idx = refs[i].m.content.indexOf(refs[i].part);
     if (idx === -1) continue;
-    droppedBytes += (refs[i].part.image_url && refs[i].part.image_url.url || '').length;
-    refs[i].m.content[idx] = { type: 'text', text: '[older tool screenshot omitted: image budget exceeded]' };
+    const size = (refs[i].part.image_url && refs[i].part.image_url.url || '').length;
+    droppedBytes += size;
+    refs[i].m.content[idx] = configuredImageBudget === undefined
+      ? { type: 'text', text: '[older tool screenshot omitted: image budget exceeded]' }
+      : { type: 'text', text: `[older image omitted: image budget exceeded, ~${Math.round(size / 1024)}KB]` };
   }
-  log('warn', 'Tool images trimmed to budget', {
+  log('warn', configuredImageBudget === undefined ? 'Tool images trimmed to budget' : 'Images trimmed to budget', {
     total: refs.length, kept: keep.size, dropped: refs.length - keep.size,
     keptBytes: used, droppedBytes, budgetBytes: MAX_TOOL_IMAGE_BYTES,
   });

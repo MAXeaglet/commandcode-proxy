@@ -103,7 +103,8 @@ commandcode/
 | `CC_DEVICE_PROJECT_DIR` | empty | Faked project directory → `deviceProjectDir` |
 | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | Space placeholder for a missing system prompt; `false` disables → `emptySystemPlaceholder` |
 | `CC_MAX_BODY_MB` | `100` | Max request body size in MB; oversized requests get `413` |
-| `CC_MAX_TOOL_IMAGE_MB` | `6` | Total per-request budget for tool screenshots (base64); older ones become a placeholder; `0` disables. See [Tool screenshot budget](#tool-screenshot-budget) |
+| `CC_MAX_TOOL_IMAGE_MB` | `6` | Responses image budget in MiB; by default applies to tool screenshots only. Explicitly setting it includes user images; `0` disables. See [Tool screenshot budget](#tool-screenshot-budget) |
+| `CC_MAX_IMAGE_MB` | unset | Alias for `CC_MAX_TOOL_IMAGE_MB`; the latter takes precedence when both are set. |
 | `CC_STREAM_IDLE_MS` | `30000` | Streaming upstream read idle timeout; see [Upstream idle timeouts](#upstream-idle-timeouts) |
 | `CC_NONSTREAM_IDLE_MS` | `90000` | Non-streaming upstream read idle timeout |
 | `CC_UPSTREAM_RETRY_MAX` | `2` | Retries for upstream disconnects **before any byte is written downstream**; `0` disables; see [Upstream transient retry](#upstream-transient-retry) |
@@ -177,8 +178,13 @@ Images are still **re-sent in full every turn**: one real session carried 11 scr
 which — with the memory amplification above (×5.1–7.4) — pushed the proxy to `anon-rss 532 MB` and triggered a
 **global OOM** on a 1 GB box. `CC_MAX_TOOL_IMAGE_MB` (default `6`) keeps the **newest** images within budget
 (at least one) and replaces the rest with `[older tool screenshot omitted: image budget exceeded]`, so the model
-knows an image was dropped instead of assuming none ever existed. Only tool screenshots are affected; images
-you attach yourself are untouched.
+knows an image was dropped instead of assuming none ever existed. With neither variable set, only tool screenshots
+are affected and user images are untouched. Explicitly setting `CC_MAX_TOOL_IMAGE_MB` or its alias
+`CC_MAX_IMAGE_MB` to a positive value includes both user images and tool screenshots in one budget: older images
+may be replaced by a text placeholder reporting their approximate size. For the previous local 6 MiB behavior,
+set `CC_MAX_IMAGE_MB=6`. `CC_MAX_TOOL_IMAGE_MB` takes precedence if both variables are set; `0` disables the budget.
+The budget counts data URL lengths (including base64 overhead), not decoded image bytes, and always keeps the
+newest image even if it exceeds the budget. It applies to Responses requests; other endpoints are unaffected.
 
 > Raise the budget if the model really needs every screenshot, but size memory as `budget × in-flight × 5–7`
 > (see [in-flight cap](#in-flight-cap-optional)).

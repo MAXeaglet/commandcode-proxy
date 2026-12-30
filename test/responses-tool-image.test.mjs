@@ -122,3 +122,56 @@ test('CC_MAX_TOOL_IMAGE_MB=0 关闭裁剪', async () => {
     assert.equal(imageParts(wire(s)).length, 3, '关掉预算后一张都不该裁');
   } finally { await s.close(); }
 });
+
+function mixedImageInput(userImage, toolImage, newestImage) {
+  return [
+    { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: userImage }] },
+    { type: 'function_call', call_id: 'mixed', name: 'screenshot', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'mixed', output: [{ type: 'input_image', image_url: toolImage }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: newestImage }] },
+  ];
+}
+
+for (const [name, env] of [
+  ['primary setting', { CC_MAX_TOOL_IMAGE_MB: '1', CC_MAX_IMAGE_MB: '0' }],
+  ['legacy alias', { CC_MAX_TOOL_IMAGE_MB: undefined, CC_MAX_IMAGE_MB: '1' }],
+]) {
+  test(`${name}: user images and tool screenshots share the budget`, async () => {
+    const s = await setup({ env });
+    try {
+      const old = fakePng(400 * 1024) + 'A';
+      const tool = fakePng(400 * 1024) + 'B';
+      const newest = fakePng(400 * 1024) + 'C';
+      await s.proxy.post('/v1/responses', { model: 'm', input: mixedImageInput(old, tool, newest) }, AUTH);
+      const msgs = wire(s);
+      assert.deepEqual(imageParts(msgs).map(p => p.image), [tool, newest]);
+      assert.match(JSON.stringify(msgs), /older image omitted: image budget exceeded, ~400KB/);
+    } finally { await s.close(); }
+  });
+}
+
+test('default retains user images while applying the existing screenshot budget', async () => {
+  const s = await setup({ env: { CC_MAX_TOOL_IMAGE_MB: undefined, CC_MAX_IMAGE_MB: undefined } });
+  try {
+    const user = fakePng(3 * 1024 * 1024);
+    const olderTool = fakePng(4 * 1024 * 1024) + 'B';
+    const newest = fakePng(3 * 1024 * 1024) + 'C';
+    const input = mixedImageInput(user, olderTool, newest);
+    input.push({ type: 'function_call', call_id: 'last', name: 'screenshot', arguments: '{}' });
+    input.push({ type: 'function_call_output', call_id: 'last', output: [{ type: 'input_image', image_url: newest }] });
+    await s.proxy.post('/v1/responses', { model: 'm', input }, AUTH);
+    const msgs = wire(s);
+    assert.deepEqual(imageParts(msgs).map(p => p.image), [user, newest, newest]);
+    assert.match(JSON.stringify(msgs), /older tool screenshot omitted/);
+  } finally { await s.close(); }
+});
+
+test('explicit total budget always retains the newest image even when oversized', async () => {
+  const s = await setup({ env: { CC_MAX_IMAGE_MB: '0.1', CC_MAX_TOOL_IMAGE_MB: undefined } });
+  try {
+    const old = fakePng(200 * 1024);
+    const newest = fakePng(300 * 1024);
+    await s.proxy.post('/v1/responses', { model: 'm', input: mixedImageInput(old, old, newest) }, AUTH);
+    assert.deepEqual(imageParts(wire(s)).map(p => p.image), [newest]);
+  } finally { await s.close(); }
+});
