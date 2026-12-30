@@ -20,7 +20,12 @@ export function normalizeUsage(u) {
   if (!ot) {  // 0, null, undefined, NaN → zero input + cached (anti false billing)
     u.inputTokens = 0;
     u.cachedInputTokens = 0;
-    if (u.outputTokens != null && u.inputTokenDetails) {
+  }
+  // 缺少可信的正输入总数时，缓存分项无法核实；保守显示为零，不用事件反推总数。
+  if (typeof u.inputTokens !== 'number' || !Number.isFinite(u.inputTokens) || u.inputTokens <= 0) {
+    u.inputTokens = 0;
+    u.cachedInputTokens = 0;
+    if (u.inputTokenDetails) {
       u.inputTokenDetails = { ...u.inputTokenDetails, cacheReadTokens: 0, cacheWriteTokens: 0, noCacheTokens: 0 };
     }
   }

@@ -180,7 +180,7 @@ for (const [label, events, expected] of [
   ['事件先于零 usage', [{ type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 100, outputTokens: 3, inputTokenDetails: { cacheWriteTokens: 0 } } }], 42],
   ['正 usage 先于事件', [{ type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 100, outputTokens: 3, inputTokenDetails: { cacheWriteTokens: 10 } } }, { type: 'cache-write-tokens', cacheWriteTokens: 42 }], 10],
   ['重复事件最后有效值', [{ type: 'cache-write-tokens', cacheWriteTokens: 11 }, { type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 100, outputTokens: 3 } }, { type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'cache-write-tokens', cacheWriteTokens: -1 }], 42],
-  ['没有 usage', [{ type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'finish', finishReason: 'stop' }], 42],
+  ['没有 usage', [{ type: 'cache-write-tokens', cacheWriteTokens: 42 }, { type: 'finish', finishReason: 'stop' }], 0],
 ]) {
   test(`cache 写入：${label}，Anthropic 与 Responses 流式和非流式一致`, async () => {
     const s = await setup({ ndjson: [{ type: 'text-delta', text: 'hello' }, ...events].map(JSON.stringify) });
@@ -218,3 +218,32 @@ test('零输出 refusal：三协议清除全部缓存计数且 Anthropic 输出�
     }
   } finally { await s.close(); }
 });
+
+for (const [label, finishEvent, eventFirst] of [
+  ['无 usage，事件在 finish 前', { type: 'finish', finishReason: 'refusal' }, true],
+  ['无 usage，事件在 finish 后', { type: 'finish', finishReason: 'refusal' }, false],
+  ['usage 缺少输入总数', { type: 'finish', finishReason: 'stop', totalUsage: { outputTokens: 3, cachedInputTokens: 20, inputTokenDetails: { noCacheTokens: 7, cacheReadTokens: 20 } } }, true],
+  ['usage 输入总数为零', { type: 'finish', finishReason: 'stop', totalUsage: { inputTokens: 0, outputTokens: 3, cachedInputTokens: 20 } }, false],
+]) {
+  test(`无法核实输入总数：${label}，三协议两种模式均清零输入及缓存`, async () => {
+    const cacheEvent = { type: 'cache-write-tokens', cacheWriteTokens: 42 };
+    const events = eventFirst ? [cacheEvent, finishEvent] : [finishEvent, cacheEvent];
+    const s = await setup({ ndjson: [{ type: 'text-delta', text: 'hello' }, ...events].map(JSON.stringify) });
+    try {
+      for (const stream of [false, true]) {
+        const cr = await postChat(s, { model: 'm', stream, messages: [{ role: 'user', content: 'hi' }] });
+        assert.equal(cr.status, 200);
+        const c = stream ? (await cr.text()).split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6))).find(chunk => chunk.usage) : await cr.json();
+        assert.deepEqual([c.usage.prompt_tokens, c.usage.prompt_tokens_details.cached_tokens], [0, 0]);
+        const ar = await postAnthropic(s, { model: 'm', max_tokens: 100, stream, messages: [{ role: 'user', content: 'hi' }] });
+        assert.equal(ar.status, 200);
+        const a = stream ? sseEvent(await ar.text(), 'message_delta') : await ar.json();
+        assert.deepEqual([a.usage.input_tokens, a.usage.cache_read_input_tokens, a.usage.cache_creation_input_tokens], [0, 0, 0]);
+        const rr = await postResponses(s, { model: 'm', stream, input: 'hi' });
+        assert.equal(rr.status, 200);
+        const r = stream ? sseEvent(await rr.text(), finishEvent.finishReason === 'refusal' ? 'response.incomplete' : 'response.completed').response : await rr.json();
+        assert.deepEqual([r.usage.input_tokens, r.usage.input_tokens_details.cached_tokens, r.usage.input_tokens_details.cache_write_tokens], [0, 0, 0]);
+      }
+    } finally { await s.close(); }
+  });
+}

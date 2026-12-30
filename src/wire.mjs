@@ -425,8 +425,8 @@ export function createSseTranslator(model, completionId, created) {
           else if (!finishReason) finishReason = 'stop';
           const fr = toOpenAIFinishReason(finishReason);
           const u = event.totalUsage || usage || {};
-          normalizeUsage(u);
           applyCapturedCacheWriteTokens(u, capturedCacheWriteTokens);
+          normalizeUsage(u);
           this.inputTokens = u.inputTokens ?? 0;
           this.outputTokens = u.outputTokens ?? 0;
           this.cachedInputTokens = u.cachedInputTokens ?? 0;
