@@ -8,6 +8,8 @@ import {
   incompleteUpstreamDetail,
   incompleteUpstreamError,
   normalizeUsage,
+  readCacheWriteTokensEvent,
+  applyCapturedCacheWriteTokens,
   mapCcEventError,
 } from '../errors.mjs';
 import { sendJSON } from '../http.mjs';
@@ -346,15 +348,17 @@ export function buildResponsesObject(responseId, model, created, fullText, think
   const o = opts || {};
   const truncated = o.finishReason === 'length';
   const paused = o.finishReason === 'pause_turn';
+  const filtered = o.finishReason === 'refusal';
   return {
     id: responseId,
     object: 'response',
     created_at: created,
-    status: (truncated || paused) ? 'incomplete' : 'completed',
+    status: (truncated || paused || filtered) ? 'incomplete' : 'completed',
     completed_at: nowUnix(),
     error: null,
     incomplete_details: truncated ? { reason: 'max_output_tokens' }
-      : paused ? { reason: 'pause_turn' } : null,
+      : paused ? { reason: 'pause_turn' }
+      : filtered ? { reason: 'content_filter' } : null,
     input: o.input || [],
     instructions: o.instructions === undefined ? null : o.instructions,
     max_output_tokens: o.max_output_tokens === undefined ? null : o.max_output_tokens,
@@ -392,6 +396,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
   let outputIndex = 0;
   const doneItems = [];
   let usage = null;
+  let capturedCacheWriteTokens = null;
   let textAcc = '';
   let finishReason = null;
   // 是否见过完成信号（见 incompleteUpstreamDetail 的口径说明）
@@ -475,6 +480,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
     // 零输出防护不能再拿它当判据 —— 只能看「有没有实际内容」。
     get hasOutput() { return outputIndex > 0 || doneItems.length > 0; },
     get stopReason() { return finishReason; },
+    get sawFinish() { return sawFinish; },
     parseLine(line) {
       const trimmed = line.trim();
       if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) return null;
@@ -536,6 +542,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
           const u = event.totalUsage || event.usage || null;
           if (u) {
             normalizeUsage(u);
+            applyCapturedCacheWriteTokens(u, capturedCacheWriteTokens);
             usage = u;
             this.inputTokens = u.inputTokens || 0;
             this.outputTokens = u.outputTokens || 0;
@@ -561,12 +568,17 @@ export function createResponsesSseTranslator(model, responseId, created) {
           break;
         }
 
+        case 'cache-write-tokens':
+          capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? capturedCacheWriteTokens;
+          applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
+          break;
         default: break;
       }
       return out.length ? out : null;
     },
     finish() {
       if (!createdSent) return [];
+      applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
       const out = closeItem();
       // 上游没有正常走完 finish —— 不能报 response.completed（那是把截断谎报成完整）。
       // 对齐 CLI：按可重试的 upstream_error 处理。
@@ -584,11 +596,14 @@ export function createResponsesSseTranslator(model, responseId, created) {
       // 'pause_turn' 同样是「后面还有内容没发完」，规范要求 status=incomplete。
       const truncated = finishReason === 'length';
       const paused = finishReason === 'pause_turn';
-      out.push(sse(truncated || paused ? 'response.incomplete' : 'response.completed', {
-        response: Object.assign(baseResponse(truncated || paused ? 'incomplete' : 'completed', doneItems.slice()), {
+      const filtered = finishReason === 'refusal';
+      const isIncomplete = truncated || paused || filtered;
+      out.push(sse(isIncomplete ? 'response.incomplete' : 'response.completed', {
+        response: Object.assign(baseResponse(isIncomplete ? 'incomplete' : 'completed', doneItems.slice()), {
           output_text: textAcc,
           incomplete_details: truncated ? { reason: 'max_output_tokens' }
-            : paused ? { reason: 'pause_turn' } : null,
+            : paused ? { reason: 'pause_turn' }
+            : filtered ? { reason: 'content_filter' } : null,
           usage: buildResponsesUsage(usage, this.outputTokens),
         }),
       }));

@@ -131,6 +131,15 @@ export async function startProxy({ upstreamPort, env = {}, cwd, execArgv = [] } 
 
   return {
     port, base, child, logs: () => logs.join(''),
+    // 日志走子进程 stdout 管道：断言日志内容前用它轮询，避免随机时序失败。
+    waitLog: async (pattern, timeoutMs = 2000) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const text = logs.join('');
+        if (pattern.test(text) || Date.now() > deadline) return text;
+        await new Promise(r => setTimeout(r, 10));
+      }
+    },
     get: (path, init) => fetch(base + path, init),
     post: (path, body, headers = {}) => fetch(base + path, {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },

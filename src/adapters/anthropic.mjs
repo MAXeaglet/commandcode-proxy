@@ -22,6 +22,8 @@ import {
   incompleteUpstreamDetail,
   incompleteUpstreamError,
   normalizeUsage,
+  readCacheWriteTokensEvent,
+  applyCapturedCacheWriteTokens,
   anthropicInputTokens,
   mapCcError,
   mapCcEventError,
@@ -350,7 +352,7 @@ export async function handleMessages(req, res) {
               );
             }
             // started 时 error 事件已在循环中经 SSE 下发，按规范 error 事件即终结
-          } else if (ctx.outputTokens === 0) {
+          } else if (ctx.outputTokens === 0 && ctx.finishReason !== 'refusal') {
             try { abortController.abort(); } catch {}
             if (!started) {
               sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
@@ -436,7 +438,7 @@ export async function handleMessages(req, res) {
       // 读完一轮 CC NDJSON。超时 / 读错误直接抛给外层 catch，外层日志用的 fullText、
       // lastCcEvent、bytesReceived、reader 在这里持续更新。
       const readRound = async (resp) => {
-        const round = { text: '', thinking: '', toolCalls: null, finishReason: 'stop', sawFinish: false, usage: null, upstreamError: null };
+        const round = { text: '', thinking: '', toolCalls: null, finishReason: 'stop', sawFinish: false, usage: null, upstreamError: null, capturedCacheWriteTokens: null };
         reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buf = '';
@@ -469,6 +471,7 @@ export async function handleMessages(req, res) {
                   round.sawFinish = true;
                   round.finishReason = mapFinishReason(event.finishReason || 'stop');
                   if (event.totalUsage || event.usage) round.usage = event.totalUsage || event.usage;
+                  applyCapturedCacheWriteTokens(round.usage, round.capturedCacheWriteTokens);
                   break;
                 case 'error':
                   lastCcEvent = event.type;
@@ -487,8 +490,12 @@ export async function handleMessages(req, res) {
                 // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
                 case 'text-start': case 'text-end': case 'start': case 'start-step':
                 case 'reasoning-start': case 'reasoning-end':
-                case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-                case 'tool-error':
+                case 'cache-write-tokens':
+                  round.capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? round.capturedCacheWriteTokens;
+                  applyCapturedCacheWriteTokens(round.usage, round.capturedCacheWriteTokens);
+                  break;
+                case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+                case 'tool-error': case 'file': case 'source': case 'abort':
                   // Silent - no user-visible content
                   break;
                 default:
@@ -575,6 +582,7 @@ export async function handleMessages(req, res) {
         // 内容长度估算输出 token，避免客户端展示/记账为 0
         const u = r.usage || {};
         normalizeUsage(u);
+        applyCapturedCacheWriteTokens(u, r.capturedCacheWriteTokens);
         const estOut = Math.max(1,
           Math.ceil((r.text.length + r.thinking.length) / 4) + (r.toolCalls ? r.toolCalls.length * 20 : 0));
         agg.input += anthropicInputTokens(u);
@@ -673,7 +681,7 @@ export async function handleMessages(req, res) {
       }
 
       // 零输出判定按实际内容：上游偶发不回 totalUsage 时，按 usage 判会把有完整文本的响应误杀成 429
-      if (!content.length) {
+      if (!content.length && finishReason !== 'refusal') {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
         return;

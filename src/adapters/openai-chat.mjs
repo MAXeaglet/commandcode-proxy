@@ -24,6 +24,8 @@ import {
   incompleteUpstreamDetail,
   incompleteUpstreamError,
   normalizeUsage,
+  readCacheWriteTokensEvent,
+  applyCapturedCacheWriteTokens,
   mapCcError,
   mapCcEventError,
 } from '../errors.mjs';
@@ -279,7 +281,7 @@ export async function handleChatCompletions(req, res) {
             if (!started) { sendJSON(res, err.status, err.body); return; }
             try { res.write(`data: ${JSON.stringify(err.body)}\n\n`); } catch {}
           // 输出 token 为 0 时记为错误，避免下游异常计费
-          } else if (translator.outputTokens === 0) {
+          } else if (translator.outputTokens === 0 && translator.stopReason !== 'refusal') {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) {
               sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
@@ -382,6 +384,7 @@ export async function handleChatCompletions(req, res) {
       let finishReason = 'stop';
       let sawFinish = false;
       let usage = null;
+      let capturedCacheWriteTokens = null;
       let toolCalls = null;
 
       reader = ccResponse.body.getReader();
@@ -417,6 +420,7 @@ export async function handleChatCompletions(req, res) {
                 sawFinish = true;
                 finishReason = mapFinishReason(event.finishReason || 'stop');
                 if (event.totalUsage) usage = event.totalUsage;
+                applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
                 break;
               case 'error':
                 lastCcEvent = event.type;
@@ -435,8 +439,12 @@ export async function handleChatCompletions(req, res) {
               // 于是线上刷屏。它们本身不携带内容（内容在 text-delta），纯粹是噪音。
               case 'text-start': case 'text-end': case 'start': case 'start-step':
               case 'reasoning-start': case 'reasoning-end':
-              case 'provider-metadata': case 'cache-write-tokens': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
-              case 'tool-error':
+              case 'cache-write-tokens':
+                capturedCacheWriteTokens = readCacheWriteTokensEvent(event) ?? capturedCacheWriteTokens;
+                applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
+                break;
+              case 'provider-metadata': case 'tool-input-start': case 'tool-input-delta': case 'tool-input-end':
+              case 'tool-error': case 'file': case 'source': case 'abort':
                 // Silent - no user-visible content
                 break;
               default:
@@ -492,8 +500,9 @@ export async function handleChatCompletions(req, res) {
         return;
       }
 
+      applyCapturedCacheWriteTokens(usage, capturedCacheWriteTokens);
       // 输出 token 为 0 时记为错误，避免下游异常计费
-      if ((usage?.outputTokens ?? 0) === 0) {
+      if ((usage?.outputTokens ?? 0) === 0 && finishReason !== 'refusal') {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
         return;
