@@ -98,7 +98,7 @@ import { getSessionId } from './session.mjs';
 /**
  * @returns {CcRequestBody}
  */
-export function buildCcRequest(openaiReq) {
+export function buildCcRequest(openaiReq, toolImages = null) {
   const { model, messages, max_tokens, temperature, tools, stream, reasoning_effort, tool_choice, parallel_tool_calls, prompt_cache_key } = openaiReq;
 
   // 提取系统提示：OpenAI 的 system / developer 都映射为系统提示。
@@ -154,6 +154,7 @@ export function buildCcRequest(openaiReq) {
             const mediaType = /^data:([^;,]+)/.exec(url)?.[1];
             const imagePart = { type: 'image', image: url };
             if (mediaType) imagePart.mimeType = mediaType;
+            if (part._toolImage && toolImages) toolImages.push(imagePart);
             return imagePart;
           }
           return part;

@@ -396,6 +396,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
   let finishReason = null;
   // 是否见过完成信号（见 incompleteUpstreamDetail 的口径说明）
   let sawFinish = false;
+  let committedOutput = false;
 
   const baseResponse = (status, output) => ({
     id: responseId, object: 'response', created_at: created, status,
@@ -475,6 +476,8 @@ export function createResponsesSseTranslator(model, responseId, created) {
     // 零输出防护不能再拿它当判据 —— 只能看「有没有实际内容」。
     get hasOutput() { return outputIndex > 0 || doneItems.length > 0; },
     get stopReason() { return finishReason; },
+    get sawFinish() { return sawFinish; },
+    get hasCommittedOutput() { return committedOutput; },
     parseLine(line) {
       const trimmed = line.trim();
       if (!trimmed || trimmed === '[DONE]' || trimmed.startsWith(':')) return null;
@@ -491,6 +494,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
         case 'text-delta': {
           const text = event.text || event.delta || '';
           if (!text) break;
+          committedOutput = true;
           if (!createdSent) out.push.apply(out, startResponse());
           if (!current || current.kind !== 'message') {
             out.push.apply(out, openItem('message', { type: 'message', id: newResponsesId('msg_'), status: 'in_progress', role: 'assistant', content: [] }));
@@ -516,6 +520,7 @@ export function createResponsesSseTranslator(model, responseId, created) {
         }
 
         case 'tool-call': {
+          committedOutput = true;
           if (!createdSent) out.push.apply(out, startResponse());
           const callId = event.toolCallId || newResponsesId('call_');
           const args = typeof event.input === 'string' ? event.input : JSON.stringify(event.input || {});
