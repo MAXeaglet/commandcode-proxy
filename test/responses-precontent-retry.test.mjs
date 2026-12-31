@@ -136,3 +136,28 @@ test('关闭重试时推理在上游结束前实时到达', async () => {
     release(); await reader.cancel();
   } finally { release(); await proxy.kill(); await upstream.close(); }
 });
+
+test('large screenshot retries preserve user images and latest tool output', async () => {
+  const counts = [];
+  const upstream = await startMockUpstream({ onRequest(req, res, seen) {
+    if (req.url !== '/v1/generate') return false;
+    const images = JSON.parse(seen.raw).params.messages.flatMap(m => m.content).filter(p => p.type === 'image');
+    counts.push(images.map(p => p.image.at(-1)).join(''));
+    res.writeHead(200);
+    if (counts.length < 3) res.end(event({ type: 'finish-step' }));
+    else good(res);
+    return true;
+  } });
+  const proxy = await startProxy({ upstreamPort: upstream.port, env: { CC_MAX_TOOL_IMAGE_MB: '32', CC_UPSTREAM_RETRY_BASE_MS: '10' } });
+  const img = c => ({ type: 'input_image', image_url: 'data:image/png;base64,' + c.repeat(3*1024*1024) });
+  try {
+    const r = await proxy.post('/v1/responses', { ...request, input: [
+      { type: 'message', role: 'user', content: [img('U')] },
+      { type: 'function_call', call_id: 'call_1', name: 'screenshot', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'call_1', output: ['A','B','C'].map(img) },
+    ] }, { Authorization: 'Bearer user_test' });
+    const text = await r.text();
+    assert.deepEqual(counts, ['UABC','UBC','UC']);
+    assert.match(text, /response.completed/);
+  } finally { await proxy.kill(); await upstream.close(); }
+});

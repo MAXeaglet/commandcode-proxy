@@ -80,7 +80,8 @@ export async function handleResponses(req, res) {
     tool_choice: typeof respReq.tool_choice === 'string' ? respReq.tool_choice : 'auto',
     tools: respReq.tools || [],
   };
-  const ccBody = buildCcRequest(chatReq);
+  const toolImages = [];
+  const ccBody = buildCcRequest(chatReq, toolImages);
   const promptCacheKey = chatReq.prompt_cache_key;
   // respReq 是 Codex/客户端送来的完整会话，比 chatReq 还大一份，及时释放避免内存驻留
   chatReq = null;
@@ -209,6 +210,24 @@ export async function handleResponses(req, res) {
         // Do not await cancel: an outstanding read can otherwise hold up retry indefinitely.
         try { reader.cancel().catch(() => {}); } catch {}
         idle.dispose();
+        // Only retry a smaller history before output. Never change user attachments.
+        const budget = (precontentRetries === 0 ? 8 : 2) * 1024 * 1024;
+        let retained = 0, omitted = 0;
+        for (let i = toolImages.length - 1; i >= 0; --i) {
+          const part = toolImages[i];
+          if (!part.image) continue;
+          if (!retained || retained + part.image.length <= budget) {
+            retained += part.image.length;
+          } else {
+            delete part.image;
+            delete part.mimeType;
+            part.type = 'text';
+            part.text = '[older tool screenshot omitted on retry; inspect again if needed]';
+            omitted++;
+          }
+        }
+        log('warn', 'Responses retry details', { cause, bytesReceived, retained, omitted,
+          finishStep: lastCcEvent === 'finish-step', elapsedMs: Date.now() - startTime });
         precontentRetries++;
         upstreamRetryStats.rewinds++;
         await sleep(UPSTREAM_RETRY_BASE_MS * precontentRetries);
