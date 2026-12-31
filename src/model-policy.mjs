@@ -67,13 +67,14 @@ export async function applyModelPolicy(requestedModel, path, reportBlocked, apiK
     return null;
   }
   const primary = normalizeRoutedModel(getPrimaryModel());
+  // An explicit catalog selection is independent of other Codex sessions.
+  if (requested && requested !== primary && await isKnownModel(requested, apiKey)) return requested;
   if (primary && isDisabledModel(primary)) {
     log('warn', 'Blocked GPT/OpenAI Codex primary model', { path, model: primary });
     reportBlocked(disabledModelMessage(primary));
     return null;
   }
   if (!requested || requested === primary) return requested || primary;
-  if (await isKnownModel(requested, apiKey)) return requested;
   if (!primary) return requested;
   log('warn', 'Rewrote auxiliary model to current primary model', {
     path, requestedModel: requested, model: primary,

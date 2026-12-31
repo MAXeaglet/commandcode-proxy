@@ -70,6 +70,19 @@ test('GPT / OpenAI Codex 在三个协议入口都返回 400 model_disabled', asy
   } finally { await s.close(); }
 });
 
+test('目录模型不受其他会话 GPT 主模型影响', async () => {
+  const cfg = makePrimaryConfig('gpt-6.3-astra');
+  const s = await setup({ env: { CC_PRIMARY_MODEL_GUARD: 'true', CC_PRIMARY_MODEL_CONFIG: cfg.path } });
+  try {
+    for (const [path, headers, body] of protocolRequests) {
+      const r = await s.proxy.post(path, { ...body, model: 'ccs-commandcode/moonshotai/Kimi-K2.6' }, headers);
+      assert.equal(r.status, 200);
+      await r.text();
+      assert.equal(s.mock.lastGenerate().body.params.model, 'moonshotai/Kimi-K2.6');
+    }
+  } finally { await s.close(); rmSync(cfg.dir, { recursive: true, force: true }); }
+});
+
 test('上游目录内的非 GPT 模型可手动选择，不被主模型守卫改写', async () => {
   const cfg = makePrimaryConfig('deepseek/deepseek-v4.1-flash');
   const s = await setup({ env: {
