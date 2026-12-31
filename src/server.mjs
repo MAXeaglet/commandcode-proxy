@@ -25,13 +25,14 @@ import { sendJSON, getApiKey } from './http.mjs';
 import { redactProxyUrl, validateUpstreamProxy } from './transport.mjs';
 import { startVersionRefresh, startKeyStateEviction } from './session.mjs';
 import { MODELS, fetchModels } from './models.mjs';
+import { isDisabledModel } from './model-policy.mjs';
 import { handleChatCompletions } from './adapters/openai-chat.mjs';
 import { handleMessages } from './adapters/anthropic.mjs';
 import { handleResponses } from './adapters/openai-responses.mjs';
 
 export async function handleModels(req, res) {
   const apiKey = getApiKey(req.headers);
-  const models = await fetchModels(apiKey);
+  const models = (await fetchModels(apiKey)).filter(m => m && (CFG.primaryModelGuard !== true || !isDisabledModel(m.id)));
   const now = nowUnix();
   sendJSON(res, 200, {
     object: 'list',

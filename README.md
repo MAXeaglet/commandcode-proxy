@@ -93,6 +93,8 @@ commandcode/
 | `HOST` | `0.0.0.0` | Listen address → `host` |
 | `CC_API_BASE` | `https://api.commandcode.ai` | Upstream base URL → `apiBase` |
 | `CC_UPSTREAM_PROXY` | *(unset)* | Route requests **to the CC upstream** through an HTTP proxy (`http://` CONNECT only); see "Upstream proxy" below → `upstreamProxy` |
+| `CC_PRIMARY_MODEL_GUARD` | `false` | Set to `true` to block GPT/OpenAI Codex; non-GPT models advertised by the provider catalog remain selectable, while unknown auxiliary models fall back to the primary model; a blocked primary model is also rejected → `primaryModelGuard` |
+| `CC_PRIMARY_MODEL_CONFIG` | `~/.codex/config.toml` | Path to the Codex config whose **top-level** `model` is read (never modified) → `primaryModelConfig` |
 | `PROJECT_SLUG` | `cc-proxy` | `x-project-slug` → `projectSlug` |
 | `LOG_FILE` | empty | Log file → `logFile` (**synchronous writes**, see [Other notes](#other-notes)) |
 | `CC_USE_PROVIDER_MODELS` | `true` | Fetch the model list dynamically → `useProviderModels` |

@@ -29,6 +29,7 @@ import {
 import { readBody, waitDrain, createIdleWatchdog, sendJSON, getApiKey } from '../http.mjs';
 import { ensureInitialized } from '../session.mjs';
 import { buildCcRequest, forwardToCC } from '../wire.mjs';
+import { applyModelPolicy } from '../model-policy.mjs';
 import {
   newResponsesId,
   convertResponsesToChat,
@@ -68,7 +69,11 @@ export async function handleResponses(req, res) {
   }
 
   const stream = chatReq.stream === true;
-  const model = chatReq.model || 'deepseek/deepseek-v4-flash';
+  const model = await applyModelPolicy(chatReq.model || 'deepseek/deepseek-v4-flash', '/v1/responses', (message) => {
+    sendResponsesError(res, 400, 'invalid_request_error', message, undefined, { code: 'model_disabled' });
+  }, apiKey);
+  if (!model) return;
+  chatReq.model = model;
   const responseId = newResponsesId('resp_');
   const created = nowUnix();
   const echoOpts = {

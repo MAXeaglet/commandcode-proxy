@@ -30,6 +30,7 @@ import { readBody, waitDrain, createIdleWatchdog, sendJSON, getApiKey } from '..
 import { ensureInitialized } from '../session.mjs';
 import { executeWebSearch } from '../web-search.mjs';
 import { buildCcRequest, forwardToCC } from '../wire.mjs';
+import { applyModelPolicy } from '../model-policy.mjs';
 import {
   mapAnthropicStopReason,
   fakeThinkingSignature,
@@ -58,7 +59,11 @@ export async function handleMessages(req, res) {
   }
 
   const stream = anthropicReq.stream === true;
-  const model = anthropicReq.model || 'claude-sonnet-4-6';
+  const model = await applyModelPolicy(anthropicReq.model || 'claude-sonnet-4-6', '/v1/messages', (message) => {
+    sendAnthropicError(res, 400, 'invalid_request_error', message);
+  }, apiKey);
+  if (!model) return;
+  anthropicReq.model = model;
 
   // Convert Anthropic → OpenAI → CC
   let openaiReq = convertAnthropicToOpenAI(anthropicReq);

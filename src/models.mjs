@@ -44,6 +44,8 @@ export const MODELS = [
   { id: 'google/gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite' },
 ];
 
+const BUILTIN_MODEL_IDS = new Set(MODELS.map(model => model.id));
+
 // ── 动态模型列表 ────────────────────────────────────
 
 export function isPricingRow(value) {
@@ -212,6 +214,16 @@ export async function applyPlanFilter(models, apiKey) {
 }
 // 列表和版本始终作为同一个快照更新。刷新失败时保留旧快照和刷新时间。
 let modelCatalog = null;
+
+/** 当前内置列表或动态 Provider 目录中是否存在该模型。 */
+export async function isKnownModel(model, apiKey) {
+  const id = String(model ?? '').trim();
+  if (!id) return false;
+  if (BUILTIN_MODEL_IDS.has(id)) return true;
+  if (!apiKey) return false;
+  const models = await fetchModels(apiKey);
+  return models.some(item => item?.id === id);
+}
 
 export async function fetchModels(apiKey) {
   const cached = modelCatalog;
